@@ -9,7 +9,6 @@ import FloatingContactDockSection from '@/components/FloatingContactDock';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { clearUrlHash } from '@/hooks/use-hashless-section-navigation';
 import SectionSkeleton from '@/components/motion/SectionSkeleton';
-import TestimonialsReviewQuotes from '@/components/TestimonialsReviewQuotes';
 import FadeInOnMount from '@/components/motion/FadeInOnMount';
 import { useDeferredMount } from '@/hooks/use-deferred-mount';
 import ErrorBoundary from '@/components/ErrorBoundary';
@@ -23,6 +22,13 @@ import SiteFooter from '@/components/SiteFooter';
 const PortfolioSection = lazy(() => import('@/components/Portfolio'));
 const TestimonialsSection = lazy(() => import('@/components/Testimonials'));
 const ServicesMarqueeSection = lazy(() => import('@/components/ServicesMarquee'));
+
+// The review text is for crawlers and screen readers and is already in the
+// prerendered HTML. The browser build adopts that markup as it stands instead of
+// shipping 168 reviews to hydrate it; the mounted section replaces it.
+const PRERENDERED_REVIEW_QUOTES = (
+  <div className="sr-only" suppressHydrationWarning dangerouslySetInnerHTML={{ __html: '' }} />
+);
 
 type DeferredSectionProps = {
   enabled: boolean;
@@ -72,7 +78,13 @@ const DeferredSection = ({
   return <div ref={placeholderRef}>{skeleton}</div>;
 };
 
-const Index = memo(({ locale }: { locale: SiteLocale }) => {
+type IndexProps = {
+  locale: SiteLocale;
+  /** Server render only: <TestimonialsReviewQuotes>, a single div.sr-only. */
+  reviewQuotes?: ReactNode;
+};
+
+const Index = memo(({ locale, reviewQuotes = PRERENDERED_REVIEW_QUOTES }: IndexProps) => {
   const isMobile = useIsMobile();
   const homeSeoByLocale: Record<
     SiteLocale,
@@ -171,7 +183,7 @@ const Index = memo(({ locale }: { locale: SiteLocale }) => {
           queueDelayMs={100}
           skeleton={
             <SectionSkeleton id="testimonials" minHeightClass="min-h-[500px]" variant="testimonial">
-              <TestimonialsReviewQuotes locale={locale} />
+              {reviewQuotes}
             </SectionSkeleton>
           }
         >

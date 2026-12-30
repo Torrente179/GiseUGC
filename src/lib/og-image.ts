@@ -1,6 +1,8 @@
 /**
- * Per-page Open Graph metadata. Browser-safe: paths, H1s, proof lines, and
- * HTML tag rewriting. Image rasterization lives in og-image-render.ts.
+ * Per-page Open Graph copy (H1s, proof lines) and HTML tag rewriting, for the
+ * build and tests. It imports every page's content, so nothing the browser
+ * loads may import it: components read og-image-meta.ts. Image rasterization
+ * lives in og-image-render.ts.
  */
 import { getOgProofLine } from '@/data/site-proof';
 import { getHubPageContent } from '@/data/hub-pages';
@@ -20,23 +22,11 @@ import {
   SITE_LOCALES,
   type SiteLocale,
 } from '@/lib/locale-path';
-import ogImageManifest from '@/data/og-image-manifest.json';
+import type { OgImageMeta } from '@/lib/og-image-meta';
 
-export const OG_SITE_ORIGIN = 'https://www.giselasaldarriaga.com';
-export const OG_FALLBACK_PATH = '/og-image-es-en-20260219.jpg';
-export const OG_FALLBACK_URL = `${OG_SITE_ORIGIN}${OG_FALLBACK_PATH}?v=20260219`;
-export const OG_IMAGE_WIDTH = 1200;
-export const OG_IMAGE_HEIGHT = 630;
+export * from '@/lib/og-image-meta';
+
 export const OG_STYLE_VERSION = '20261013b';
-
-export type OgImageMeta = {
-  path: string;
-  url: string;
-  width: number;
-  height: number;
-  alt: string;
-  fallback: boolean;
-};
 
 export type OgRouteCopy = {
   locale: SiteLocale;
@@ -86,34 +76,6 @@ export const getOgRouteCopy = (localePath: string, locale: SiteLocale = getLocal
 
 export const getAllOgRouteCopy = (): OgRouteCopy[] =>
   PAGE_REGISTRY.flatMap((entry) => SITE_LOCALES.map((locale) => getOgRouteCopy(entry.paths[locale], locale)));
-
-export const fallbackOgImageMeta = (alt: string): OgImageMeta => ({
-  path: OG_FALLBACK_PATH,
-  url: OG_FALLBACK_URL,
-  width: OG_IMAGE_WIDTH,
-  height: OG_IMAGE_HEIGHT,
-  alt,
-  fallback: true,
-});
-
-const manifestMap = ogImageManifest as Record<string, OgImageMeta>;
-
-export const getOgImageMeta = (localePath: string, alt?: string): OgImageMeta => {
-  const copy = getOgRouteCopy(localePath);
-  const fromManifest = manifestMap[copy.localePath];
-  if (fromManifest) return fromManifest;
-  if (!copy.h1.trim()) return fallbackOgImageMeta(alt ?? 'Gisela Saldarriaga');
-  throw new Error(
-    `Missing OG image for ${copy.localePath}. Fallback is only for routes without an H1 — regenerate the OG manifest.`,
-  );
-};
-
-export const getOgImageMetaForCanonical = (canonical: string, alt?: string): OgImageMeta => {
-  const url = new URL(canonical);
-  const pathname = url.pathname.endsWith('/') || url.pathname === '/' ? url.pathname : `${url.pathname}/`;
-  const normalized = pathname === '/en/' || pathname === '/' ? pathname : pathname;
-  return getOgImageMeta(normalized === '/en' ? '/en/' : normalized, alt);
-};
 
 const escapeAttribute = (value: string) =>
   value.replace(/&/gu, '&amp;').replace(/"/gu, '&quot;').replace(/</gu, '&lt;').replace(/>/gu, '&gt;');

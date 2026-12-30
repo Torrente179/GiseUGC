@@ -5,7 +5,7 @@ import { getHomePath, getHubPath, getResourcePath, getServicePath } from '@/lib/
 import type { ResourceLandingRouteData } from '@/data/landing-route-types';
 import { CONTENT_DATES, formatLastUpdatedLabel } from '@/data/content-dates';
 import { HUB_LABELS } from '@/data/hub-labels';
-import { getAllResourceIds, getResourcePageContent, type ComparisonTable } from '@/data/resource-pages';
+import type { ComparisonTable } from '@/data/resource-pages';
 import Navbar from '@/components/Navbar';
 import SiteFooter from '@/components/SiteFooter';
 import PageSeo from '@/components/PageSeo';
@@ -127,18 +127,11 @@ const ResourcePage = ({
   locale,
   routeData,
 }: ResourcePageProps) => {
-  const { page, relatedServices } = routeData;
+  const { page, relatedServices, otherGuides } = routeData;
   const labels = {
     ...localeLabels[locale],
     lastUpdated: formatLastUpdatedLabel(CONTENT_DATES.resources, locale),
   };
-  const otherGuides = useMemo(
-    () =>
-      getAllResourceIds()
-        .filter((id) => id !== resourceId)
-        .map((id) => ({ id, label: getResourcePageContent(id, locale).navLabel })),
-    [locale, resourceId],
-  );
 
   const { handleHashLinkClick } = useHashlessSectionNavigation();
   const chapters = useMemo(

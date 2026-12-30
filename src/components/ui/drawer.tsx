@@ -1,7 +1,10 @@
 import * as React from "react"
 import { Drawer as DrawerPrimitive } from "vaul"
 
-import { cn } from "@/lib/utils"
+import { twMerge } from "tailwind-merge"
+import { cn as join } from "@/lib/utils"
+
+const cn = (...inputs: Parameters<typeof join>) => twMerge(join(...inputs))
 
 const Drawer = ({
   shouldScaleBackground = true,

@@ -1,6 +1,7 @@
 import type { ServicePageContent, RelatedServiceSummary } from '@/data/service-pages';
 import type { ResourcePageContent } from '@/data/resource-pages';
-import type { ServicePageId } from '@/lib/locale-path';
+import type { LegalPageContent } from '@/data/legal-pages';
+import type { ResourcePageId, ServicePageId } from '@/lib/locale-path';
 
 export type ServiceNavLink = {
   id: ServicePageId;
@@ -35,4 +36,9 @@ export type RelatedRouteCard<T extends string> = {
 export type ResourceLandingRouteData = {
   page: ResourcePageContent;
   relatedServices: RelatedRouteCard<ServicePageId>[];
+  otherGuides: { id: ResourcePageId; label: string }[];
+};
+
+export type LegalRouteData = {
+  page: LegalPageContent;
 };

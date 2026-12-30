@@ -6,19 +6,26 @@ import App, { type AppRouteComponents } from '@/App';
 import { LocaleProvider } from '@/lib/locale-context';
 import Index from '@/pages/Index';
 import NotFound from '@/pages/NotFound';
+import TestimonialsReviewQuotes from '@/components/TestimonialsReviewQuotes';
 import ServiceLandingPage from '@/components/ServiceLandingPage';
 import ResourcePage from '@/components/ResourcePage';
 import LegalPage from '@/components/LegalPage';
 import HubPage from '@/components/HubPage';
 import {
+  buildLegalRouteData,
   buildResourceLandingRouteData,
   buildServiceLandingRouteData,
 } from '@/data/landing-route-data.server';
 import type {
+  LegalPageId,
   ServicePageId,
   ResourcePageId,
   SiteLocale,
 } from '@/lib/locale-path';
+
+const ServerIndex = ({ locale }: { locale: SiteLocale }) => (
+  <Index locale={locale} reviewQuotes={<TestimonialsReviewQuotes locale={locale} />} />
+);
 
 const ServerResourcePage = ({
   resourceId,
@@ -48,13 +55,27 @@ const ServerServiceLandingPage = ({
   />
 );
 
+const ServerLegalPage = ({
+  pageId,
+  locale,
+}: {
+  pageId: LegalPageId;
+  locale: SiteLocale;
+}) => (
+  <LegalPage
+    pageId={pageId}
+    locale={locale}
+    routeData={buildLegalRouteData(pageId, locale)}
+  />
+);
+
 const routeComponents: AppRouteComponents = {
-  Index,
+  Index: ServerIndex,
   NotFound,
   HubPage,
   ServiceLandingPage: ServerServiceLandingPage,
   ResourcePage: ServerResourcePage,
-  LegalPage,
+  LegalPage: ServerLegalPage,
 };
 
 export const render = (url: string): Promise<string> =>

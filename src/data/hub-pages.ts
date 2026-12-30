@@ -1,6 +1,6 @@
 import { SITE_PROOF } from '@/data/site-proof';
 import { HUB_LABELS } from '@/data/hub-labels';
-import { PRICING_GUIDE_HUB } from '@/data/resource-pages';
+import { PRICING_GUIDE_HUB } from '@/data/fiverr-pricing';
 import { FIVERR_PROFILE_URL } from '@/lib/contact-channels';
 import {
   getHomeSectionHref,

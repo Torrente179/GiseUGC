@@ -53,7 +53,8 @@ const renderHome = (path: string, locale: SiteLocale) =>
   renderToStaticMarkup(
     <StaticRouter location={path}>
       <LocaleProvider>
-        <Index locale={locale} />
+        {/* As src/entry-server.tsx renders it. */}
+        <Index locale={locale} reviewQuotes={<TestimonialsReviewQuotes locale={locale} />} />
       </LocaleProvider>
     </StaticRouter>,
   );

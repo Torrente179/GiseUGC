@@ -5,13 +5,16 @@ import {
 } from '@/data/service-pages';
 import { SERVICE_HERO_REVIEW_ID } from '@/data/service-hero-reviews';
 import { FIVERR_COUNTRY_NAMES, FIVERR_REVIEWS } from '@/data/fiverr-reviews';
-import { getResourcePageContent } from '@/data/resource-pages';
+import { getLegalPageContent } from '@/data/legal-pages';
+import { getAllResourceIds, getResourcePageContent } from '@/data/resource-pages';
 import type {
+  LegalRouteData,
   ResourceLandingRouteData,
   ServiceHeroReview,
   ServiceLandingRouteData,
 } from '@/data/landing-route-types';
 import type {
+  LegalPageId,
   ServicePageId,
   ResourcePageId,
   SiteLocale,
@@ -33,8 +36,15 @@ export const buildResourceLandingRouteData = (
         metaDescription: service.metaDescription,
       };
     }),
+    otherGuides: getAllResourceIds()
+      .filter((id) => id !== resourceId)
+      .map((id) => ({ id, label: getResourcePageContent(id, locale).navLabel })),
   };
 };
+
+export const buildLegalRouteData = (pageId: LegalPageId, locale: SiteLocale): LegalRouteData => ({
+  page: getLegalPageContent(pageId, locale),
+});
 
 /**
  * The service's hero review, built here so a page ships one review instead of

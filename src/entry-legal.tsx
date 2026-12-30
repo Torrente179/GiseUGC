@@ -1,4 +1,9 @@
 import LegalPage from '@/components/LegalPage';
-import { bootstrapApp } from '@/client-runtime';
+import { bootstrapApp, readEmbeddedRouteData } from '@/client-runtime';
+import type { LegalRouteData } from '@/data/landing-route-types';
 
-bootstrapApp({ LegalPage });
+const routeData = readEmbeddedRouteData<LegalRouteData>();
+
+bootstrapApp({
+  LegalPage: (props) => <LegalPage {...props} routeData={routeData} />,
+});

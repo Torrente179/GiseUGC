@@ -1,6 +1,11 @@
 import { clsx, type ClassValue } from "clsx"
-import { twMerge } from "tailwind-merge"
 
+/**
+ * Joins class names. It does not resolve Tailwind conflicts: tailwind-merge is
+ * 12 KB gzipped on every page, and no caller passes two competing utilities.
+ * A component that accepts overriding utilities should call twMerge itself
+ * (see ui/drawer.tsx).
+ */
 export function cn(...inputs: ClassValue[]) {
-  return twMerge(clsx(inputs))
+  return clsx(inputs)
 }

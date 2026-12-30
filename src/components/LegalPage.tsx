@@ -5,7 +5,8 @@ import SiteFooter from '@/components/SiteFooter';
 import Navbar from '@/components/Navbar';
 import PageSeo from '@/components/PageSeo';
 import { RevealSection } from '@/components/motion/RevealSection';
-import { getLegalPageContent } from '@/data/legal-pages';
+import type { LegalRouteData } from '@/data/landing-route-types';
+import { serializeRouteDataJson } from '@/lib/inline-copy-links';
 import { getHomePath, type LegalPageId, type SiteLocale } from '@/lib/locale-path';
 import { CONTENT_DATES } from '@/data/content-dates';
 import { useActiveSection } from '@/hooks/use-active-section';
@@ -19,6 +20,7 @@ const buildUrl = (pathname: string) => new URL(pathname, SITE_URL).toString();
 type LegalPageProps = {
   pageId: LegalPageId;
   locale: SiteLocale;
+  routeData: LegalRouteData;
 };
 
 const localeLabels = {
@@ -52,8 +54,8 @@ const sectionTitle = (title: string) => title.replace(/^\d+\.\s*/u, '');
  * sticky contents panel, numbered chapters and the close card. Styles:
  * src/styles/guide.css.
  */
-const LegalPage = ({ pageId, locale }: LegalPageProps) => {
-  const page = getLegalPageContent(pageId, locale);
+const LegalPage = ({ locale, routeData }: LegalPageProps) => {
+  const { page } = routeData;
   const labels = localeLabels[locale];
   const { handleHashLinkClick } = useHashlessSectionNavigation();
   const activeSection = useActiveSection(
@@ -123,6 +125,11 @@ const LegalPage = ({ pageId, locale }: LegalPageProps) => {
           xDefault: buildUrl(locale === 'es' ? page.path : page.alternatePath),
         }}
         structuredData={schema}
+      />
+      <script
+        id="route-data"
+        type="application/json"
+        dangerouslySetInnerHTML={{ __html: serializeRouteDataJson(routeData) }}
       />
       <Navbar />
 

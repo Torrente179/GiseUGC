@@ -1,5 +1,5 @@
 import { useEffect } from 'react';
-import { getOgImageMetaForCanonical } from '@/lib/og-image';
+import { getOgImageMetaForCanonical } from '@/lib/og-image-meta';
 
 type AlternateLinks = {
   es: string;

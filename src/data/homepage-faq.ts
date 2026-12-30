@@ -1,6 +1,6 @@
 import esTranslation from '@/locales/es/translation.json';
 import enTranslation from '@/locales/en/translation.json';
-import { FIVERR_PRICING } from '@/data/resource-pages';
+import { FIVERR_PRICING } from '@/data/fiverr-pricing';
 import { getResourcePath, type SiteLocale } from '@/lib/locale-path';
 import { visibleInlineCopy } from '@/lib/inline-copy-links';
 
