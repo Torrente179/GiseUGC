@@ -14,7 +14,15 @@ export type Sample = { offset: number; size: number; duration: number; compositi
 export type LoopTrack = { init: Uint8Array; codec: string; seconds: number; samples: Sample[] };
 
 /** The bytes in so far, from the start of the file. */
-export type GrowingFile = { data: Uint8Array; loaded: number; onProgress: Set<() => void> };
+export type GrowingFile = {
+  data: Uint8Array;
+  loaded: number;
+  onProgress: Set<() => void>;
+  /** The download ended early: nothing more is coming. */
+  failed?: boolean;
+  /** Whether a player is showing it from here right now. */
+  playing?: () => boolean;
+};
 
 const TRACK_ID = 1;
 /** Frames in the first fragment at least, so playback opens with some ahead. */
@@ -247,40 +255,52 @@ export const playWhileLoading = (file: GrowingFile): { url: string; stop: () => 
 
   const stop = () => {
     file.onProgress.delete(feed);
+    file.playing = undefined;
     URL.revokeObjectURL(url);
   };
   const feed = () => {
-    if (!buffer || buffer.updating || source.readyState !== 'open') return;
+    if (!buffer || buffer.updating || source.readyState === 'closed') return;
     if (next === samples.length) {
-      source.endOfStream();
+      if (source.readyState === 'open') source.endOfStream();
       file.onProgress.delete(feed);
       return;
     }
     let end = next;
     while (end < samples.length && samples[end].offset + samples[end].size <= file.loaded) end += 1;
-    if (end === next || (next === 0 && end < Math.min(FIRST_FRAMES, samples.length))) return;
-    try {
-      buffer.appendBuffer(buildFragment(file.data, samples, next, end));
-      next = end;
-    } catch {
+    if (end === next || (next === 0 && end < Math.min(FIRST_FRAMES, samples.length))) {
       // The player reports the error and streams the file itself.
+      if (file.failed && source.readyState === 'open') source.endOfStream('network');
+      return;
+    }
+    try {
+      const fragment = buildFragment(file.data, samples, next, end);
+      next = end;
+      buffer.appendBuffer(fragment);
+    } catch {
       if (source.readyState === 'open') source.endOfStream('decode');
     }
   };
-  source.addEventListener(
-    'sourceopen',
-    () => {
-      try {
-        buffer = source.addSourceBuffer(type);
-        source.duration = seconds;
-        buffer.addEventListener('updateend', feed);
-        buffer.appendBuffer(init);
-      } catch {
-        if (source.readyState === 'open') source.endOfStream('decode');
-      }
-    },
-    { once: true },
-  );
-  file.onProgress.add(feed);
+  // Opens again, empty, when the page comes back from the back/forward cache.
+  // (Appending more after the end reopens it too, with its buffer in place.)
+  source.addEventListener('sourceopen', () => {
+    if (source.sourceBuffers.length) return;
+    try {
+      buffer = source.addSourceBuffer(type);
+      next = 0;
+      source.duration = seconds;
+      buffer.addEventListener('updateend', feed);
+      // iOS may take frames back when memory is short: hand them over again.
+      buffer.addEventListener('bufferedchange', (event) => {
+        if (!(event as Event & { removedRanges?: TimeRanges }).removedRanges?.length) return;
+        next = 0;
+        feed();
+      });
+      buffer.appendBuffer(init);
+      file.onProgress.add(feed);
+    } catch {
+      if (source.readyState === 'open') source.endOfStream('decode');
+    }
+  });
+  file.playing = () => source.readyState !== 'closed';
   return { url, stop };
 };

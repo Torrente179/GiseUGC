@@ -353,7 +353,7 @@ const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
           if (loading) {
             loading.stop();
             loading = null;
-            attach(feed.src);
+            attachPreview();
             return;
           }
           if (heldPreview) {

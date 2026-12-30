@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { buildFragment, readLoopTrack } from '@/lib/progressive-loop';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { buildFragment, playWhileLoading, readLoopTrack, type GrowingFile } from '@/lib/progressive-loop';
 
 const bytes = (...values: number[]) => Uint8Array.from(values);
 const u32 = (...values: number[]) => {
@@ -80,5 +80,88 @@ describe('a loop played while it downloads', () => {
   it('refuses a file it does not understand', () => {
     const { file } = makeLoop(2);
     expect(() => readLoopTrack(file, file.length)).toThrow('one track');
+  });
+
+  describe('in a player', () => {
+    class FakeBuffer extends EventTarget {
+      updating = false;
+      appended: Uint8Array[] = [];
+      appendBuffer(data: Uint8Array) {
+        this.appended.push(data);
+        this.dispatchEvent(new Event('updateend'));
+      }
+    }
+    class FakeSource extends EventTarget {
+      static last: FakeSource;
+      static isTypeSupported = () => true;
+      readyState = 'closed';
+      sourceBuffers: FakeBuffer[] = [];
+      ended: (string | undefined)[] = [];
+      duration = 0;
+      constructor() {
+        super();
+        FakeSource.last = this;
+      }
+      addSourceBuffer() {
+        const buffer = new FakeBuffer();
+        this.sourceBuffers = [buffer];
+        return buffer;
+      }
+      endOfStream(reason?: string) {
+        this.readyState = 'ended';
+        this.ended.push(reason);
+      }
+      open() {
+        this.readyState = 'open';
+        this.dispatchEvent(new Event('sourceopen'));
+      }
+      close() {
+        this.readyState = 'closed';
+        this.sourceBuffers = [];
+      }
+    }
+    const play = (loaded?: number) => {
+      vi.stubGlobal('MediaSource', FakeSource);
+      vi.stubGlobal('URL', { createObjectURL: () => 'blob:loop', revokeObjectURL: vi.fn() });
+      const { file: data, header } = makeLoop();
+      const file: GrowingFile = { data, loaded: loaded ?? header, onProgress: new Set() };
+      const player = playWhileLoading(file)!;
+      const source = FakeSource.last;
+      source.open();
+      return { file, player, source };
+    };
+    const report = (file: GrowingFile) => file.onProgress.forEach((call) => call());
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('hands over the frames as they arrive, then ends', () => {
+      const { file, source } = play();
+      expect(source.sourceBuffers[0].appended).toHaveLength(1);
+      file.loaded = file.data.length;
+      report(file);
+      expect(source.sourceBuffers[0].appended).toHaveLength(2);
+      expect(source.ended).toEqual([undefined]);
+    });
+
+    it('reports a download that failed, so the player streams the file', () => {
+      const { file, source } = play();
+      file.failed = true;
+      report(file);
+      expect(source.ended).toEqual(['network']);
+    });
+
+    it('fills again after a page restore, and after iOS takes frames back', () => {
+      const { file, source } = play();
+      file.loaded = file.data.length;
+      report(file);
+      source.close();
+      expect(file.playing!()).toBe(false);
+      source.open();
+      expect(file.playing!()).toBe(true);
+      const [buffer] = source.sourceBuffers;
+      expect(buffer.appended).toHaveLength(2);
+      buffer.dispatchEvent(Object.assign(new Event('bufferedchange'), { removedRanges: { length: 1 } }));
+      expect(buffer.appended).toHaveLength(3);
+    });
   });
 });

@@ -302,6 +302,10 @@ const startPreview = (url: string, openingFirst: boolean) => {
     })
     .catch(() => {
       if (previews.get(url) === entry) previews.delete(url);
+      const { file } = download;
+      if (!file) return;
+      file.failed = true;
+      file.onProgress.forEach((report) => report());
     })
     .finally(() => {
       entry.pending = undefined;
@@ -352,7 +356,8 @@ const yieldConnection = (slug?: string) => {
   waiting.loop = undefined;
   waiting.head = undefined;
   previews.forEach((entry, url) => {
-    if (!entry.download || nearlyDone(entry)) return;
+    // One that a player on screen is showing goes on.
+    if (!entry.download || entry.download.file?.playing?.() || nearlyDone(entry)) return;
     previews.delete(url);
     entry.download.controller.abort();
   });
