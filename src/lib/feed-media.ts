@@ -185,7 +185,7 @@ const trimPreviews = (budget = PREVIEW_CACHE_BYTES) => {
 
 /*
  * One connection, one order: the video on screen first, then the loop that
- * shows next, then the opening second of the reel a tap would open. Loading
+ * shows next, then the opening seconds of the reel a tap would open. Loading
  * them side by side made each start late (measured at 20 Mbps: a service
  * page's first loop stalled 3-5 times while the next one downloaded beside it).
  */
@@ -393,7 +393,7 @@ export const warmFeedVideo = (url: string | null | undefined) => {
 };
 
 /**
- * Loads the opening second of the reel a tap would open, after everything the
+ * Loads the opening seconds of the reel a tap would open, after everything the
  * screen needs, so the theater starts on it at once.
  */
 export const warmReelHead = (slug: string | undefined) => {

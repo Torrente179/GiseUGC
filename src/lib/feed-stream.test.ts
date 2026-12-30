@@ -283,12 +283,12 @@ describe('feed streams', () => {
       const [init, sizes] = FEED_PLAYLISTS[avcSlug].avc!;
       await settle(stream);
       sent.length = 0;
-      return { stream, media, init, first: sizes[0] };
+      return { stream, media, init, first: sizes[0], second: sizes[1] };
     };
 
     it('brings the init and first segments together, and no playlist', async () => {
-      const { media, init, first } = await start();
-      const fetchMock = vi.fn(async () => new Response(new Uint8Array(init + first).fill(7), { status: 206 }));
+      const { media, init, first, second } = await start();
+      const fetchMock = vi.fn(async () => new Response(new Uint8Array(init + first + second).fill(7), { status: 206 }));
       vi.stubGlobal('fetch', fetchMock);
       new media.FeedPlayerPool().acquire(avcSlug);
       await vi.waitFor(() => expect(instances).toHaveLength(1));
@@ -297,8 +297,9 @@ describe('feed streams', () => {
       expect(fetchMock).not.toHaveBeenCalled();
       expect(((await request(0, init)) as ArrayBuffer).byteLength).toBe(init);
       expect(((await request(init, init + first)) as ArrayBuffer).byteLength).toBe(first);
+      expect(((await request(init + first, init + first + second)) as ArrayBuffer).byteLength).toBe(second);
       expect(fetchMock).toHaveBeenCalledTimes(1);
-      expect(fetchMock).toHaveBeenCalledWith(file, expect.objectContaining({ headers: { Range: `bytes=0-${init + first - 1}` } }));
+      expect(fetchMock).toHaveBeenCalledWith(file, expect.objectContaining({ headers: { Range: `bytes=0-${init + first + second - 1}` } }));
       expect(sent).toEqual([]);
     });
 
@@ -312,8 +313,8 @@ describe('feed streams', () => {
     });
 
     it('uses a head loaded ahead, again and again', async () => {
-      const { stream, media, init, first } = await start();
-      const fetchMock = vi.fn(async () => new Response(new Uint8Array(init + first), { status: 206 }));
+      const { stream, media, init, first, second } = await start();
+      const fetchMock = vi.fn(async () => new Response(new Uint8Array(init + first + second), { status: 206 }));
       vi.stubGlobal('fetch', fetchMock);
       await stream.prefetchStreamHead(avcSlug);
       await stream.prefetchStreamHead(avcSlug);

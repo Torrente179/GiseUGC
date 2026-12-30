@@ -25,7 +25,7 @@ import { R2_MEDIA_BASE_URL } from '@/data/portfolio-clips';
  *
  * A stream starts in one request, not three in a row: the playlists ship with
  * the site (src/data/feed-playlists.ts), and the init segment comes in the same
- * range request as the first segment (StreamHead).
+ * range request as the first segments (StreamHead).
  *
  * Measured in WebKit at 20 Mbps: a reel whose head was loaded starts in
  * ~0.16 s, where the same file as a plain <video> took 1.2 s (3 Mbps reel) to
@@ -120,29 +120,41 @@ export const expandPlaylist = ([init, sizes, durations]: CompactPlaylist, uri: s
 /** Gives up on a stalled head; hls.js then loads the parts itself, with retries. */
 const HEAD_TIMEOUT_MS = 20_000;
 
+/** Segments in a head: browsers start playing once the second one is in. */
+const HEAD_SEGMENTS = 2;
+
 /**
- * A stream's init segment and first segment in one range request. The init
- * part is handed over as soon as it is in, the first segment when complete.
+ * A stream's init segment and first segments in one range request. Each part is
+ * handed over as soon as it is in.
  */
 class StreamHead {
-  readonly init: Promise<ArrayBuffer>;
-  readonly first: Promise<ArrayBuffer>;
+  readonly parts: { start: number; end: number; data: Promise<ArrayBuffer> }[];
+  readonly bytes: number;
   loaded = false;
+  /** Settles when the download is over; rejects if it failed. */
+  readonly done: Promise<void>;
   private readonly controller = new AbortController();
 
-  constructor(url: string, readonly initBytes: number, readonly bytes: number) {
-    let initIn!: (data: ArrayBuffer) => void;
-    let initFailed!: (error: unknown) => void;
-    this.init = new Promise((resolve, reject) => {
-      initIn = resolve;
-      initFailed = reject;
+  constructor(url: string, [init, sizes]: CompactPlaylist) {
+    let end = 0;
+    const deliver: ((data: ArrayBuffer) => void)[] = [];
+    const fail: ((error: unknown) => void)[] = [];
+    this.parts = [init, ...sizes.slice(0, HEAD_SEGMENTS)].map((size) => {
+      const start = end;
+      end += size;
+      const data = new Promise<ArrayBuffer>((resolve, reject) => {
+        deliver.push(resolve);
+        fail.push(reject);
+      });
+      data.catch(() => undefined);
+      return { start, end, data };
     });
-    this.first = this.download(url, initIn);
-    this.first.catch(initFailed);
-    this.init.catch(() => undefined);
+    this.bytes = end;
+    this.done = this.download(url, deliver);
+    this.done.catch((error: unknown) => fail.forEach((reject) => reject(error)));
   }
 
-  private async download(url: string, initIn: (data: ArrayBuffer) => void) {
+  private async download(url: string, deliver: ((data: ArrayBuffer) => void)[]) {
     const timeout = globalThis.setTimeout(() => this.controller.abort(), HEAD_TIMEOUT_MS);
     try {
       const response = await fetch(url, {
@@ -152,23 +164,27 @@ class StreamHead {
       });
       if (response.status !== 206 || !response.body) throw new Error(`Head: ${response.status}`);
       const reader = response.body.getReader();
-      const init = new Uint8Array(this.initBytes);
-      const first = new Uint8Array(this.bytes - this.initBytes);
-      let loaded = 0;
+      const buffers = this.parts.map(({ start, end }) => new Uint8Array(end - start));
+      let at = 0;
+      let part = 0;
       for (;;) {
         const { done, value } = await reader.read();
         if (done) break;
-        const inInit = Math.min(Math.max(this.initBytes - loaded, 0), value.length);
-        if (inInit) {
-          init.set(value.subarray(0, inInit), loaded);
-          if (loaded + inInit === this.initBytes) initIn(init.buffer);
+        let rest = value;
+        while (rest.length && part < buffers.length) {
+          const { start, end } = this.parts[part];
+          const piece = rest.subarray(0, end - at);
+          buffers[part].set(piece, at - start);
+          at += piece.length;
+          rest = rest.subarray(piece.length);
+          if (at === end) {
+            deliver[part](buffers[part].buffer);
+            part += 1;
+          }
         }
-        first.set(value.subarray(inInit), loaded + inInit - this.initBytes);
-        loaded += value.length;
       }
-      if (loaded !== this.bytes) throw new Error(`Head: ${loaded} of ${this.bytes} bytes`);
+      if (at !== this.bytes) throw new Error(`Head: ${at} of ${this.bytes} bytes`);
       this.loaded = true;
-      return first.buffer;
     } finally {
       globalThis.clearTimeout(timeout);
     }
@@ -184,16 +200,16 @@ class StreamHead {
  * card does not download them again every turn. The oldest go first.
  */
 const spareHeads = new Map<string, StreamHead>();
-const SPARE_HEAD_BYTES = 12 * 1024 * 1024;
+const SPARE_HEAD_BYTES = 16 * 1024 * 1024;
 
 const streamFile = (src: string) => src.replace(/m3u8$/u, 'mp4');
 
 const playlistFor = (slug: string, codec: StreamCodec) => playlists[slug]?.[codec];
 
-const startHead = (src: string, [init, sizes]: CompactPlaylist) => new StreamHead(streamFile(src), init, init + sizes[0]);
+const startHead = (src: string, playlist: CompactPlaylist) => new StreamHead(streamFile(src), playlist);
 
 /**
- * Loads a reel's opening second into memory, for the reel a tap would open.
+ * Loads a reel's opening into memory, for the reel a tap would open.
  * Settles when the download is over.
  */
 export const prefetchStreamHead = async (slug: string) => {
@@ -216,7 +232,7 @@ export const prefetchStreamHead = async (slug: string) => {
       total -= bytes;
     }
   }
-  await head.first.catch(() => {
+  await head.done.catch(() => {
     if (spareHeads.get(src) === head) spareHeads.delete(src);
   });
 };
@@ -242,26 +258,25 @@ export const dropStreamHeads = () => {
 const createLoaders = (Hls: HlsConstructor, src: string, playlist: CompactPlaylist) => {
   const file = streamFile(src);
   const uri = file.slice(file.lastIndexOf('/') + 1);
-  const [initBytes, sizes] = playlist;
   let head: StreamHead | null = spareHeads.get(src) ?? null;
-  // hls.js may rewrite a segment's timestamps in place; a kept head stays as is.
-  const handOver = (from: StreamHead, part: Promise<ArrayBuffer>) =>
-    spareHeads.get(src) === from ? part.then((data) => data.slice(0)) : part;
+  /** The head this stream started itself; a kept one may still serve others. */
+  let own: StreamHead | null = null;
 
   /** What this request can be answered with, or `null` to send it as usual. */
   const answer = (context: LoaderContext): Promise<string | ArrayBuffer> | null => {
     if (context.url === src) return Promise.resolve(expandPlaylist(playlist, uri));
-    if (context.rangeStart === 0 && context.rangeEnd === initBytes) {
-      head ??= startHead(src, playlist);
-      return handOver(head, head.init);
+    if (context.rangeStart === 0 && context.rangeEnd === playlist[0] && !head) {
+      head = startHead(src, playlist);
+      own = head;
     }
-    if (head && context.rangeStart === initBytes && context.rangeEnd === initBytes + sizes[0]) {
-      const first = handOver(head, head.first);
-      // Media Source has it from here on; a refetch goes to the browser cache.
-      head = null;
-      return first;
-    }
-    return null;
+    const from = head;
+    const index = from?.parts.findIndex(({ start, end }) => context.rangeStart === start && context.rangeEnd === end) ?? -1;
+    if (!from || index < 0) return null;
+    // Media Source has it all from here on; a refetch goes to the browser cache.
+    if (index === from.parts.length - 1) head = null;
+    // hls.js may rewrite a segment's timestamps in place; a kept head stays as is.
+    const { data } = from.parts[index];
+    return spareHeads.get(src) === from ? data.then((part) => part.slice(0)) : data;
   };
 
   const Base = Hls.DefaultConfig.loader;
@@ -330,9 +345,7 @@ const createLoaders = (Hls: HlsConstructor, src: string, playlist: CompactPlayli
     }
   }
 
-  const abort = () => {
-    if (head && spareHeads.get(src) !== head) head.abort();
-  };
+  const abort = () => own?.abort();
   return { loader: HeadLoader, abort };
 };
 
