@@ -269,8 +269,6 @@ const ServicesMarquee = ({ sectionId, liteMobile = false }: ServicesMarqueeProps
         const updateViewportMode = () => {
             isMobileViewportRef.current = window.innerWidth < MOBILE_BREAKPOINT_PX;
         };
-        updateViewportMode();
-        viewportWidthRef.current = window.innerWidth;
 
         const syncDocumentVisibility = () => {
             isDocumentVisibleRef.current = document.visibilityState === 'visible';
@@ -342,7 +340,11 @@ const ServicesMarquee = ({ sectionId, liteMobile = false }: ServicesMarqueeProps
             });
         };
 
+        // The width is read here, with the track, not while mounting: there it
+        // forced the layout of the 36 new cards inside React's commit.
         const initTimeout = setTimeout(() => {
+            updateViewportMode();
+            viewportWidthRef.current = window.innerWidth;
             measureTrack(false);
         }, 50);
         window.addEventListener('resize', handleResize);

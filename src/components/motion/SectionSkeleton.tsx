@@ -30,6 +30,11 @@ const SectionSkeleton = ({
     <div
       className="absolute inset-0 flex flex-col items-center justify-center gap-4 px-8"
       aria-hidden={children ? true : undefined}
+      // The shimmer moves a background, which only the main thread can draw, so
+      // every placeholder waiting further down the page repainted 60 times a
+      // second. Skipped until it comes near the screen. The box is absolute, so
+      // the section's height does not depend on it.
+      style={{ contentVisibility: 'auto' }}
     >
       {variant === 'cards' && (
         <div className="w-full max-w-5xl grid grid-cols-2 md:grid-cols-3 gap-4">
