@@ -62,3 +62,23 @@
     object-fit: cover;
   }
 }
+
+/*
+ * The same two rules as service-keynote.css. Without a size these icons fill
+ * the column until that file arrives, and Chrome counts the change as a large
+ * layout shift although they are far below the first screen.
+ */
+.kn--m .kn-mkt-icon {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, #14758f, #2ca6c8);
+  color: #fff;
+}
+
+.kn--m .kn-mkt-icon svg {
+  width: 22px;
+  height: 22px;
+}

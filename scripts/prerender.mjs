@@ -44,8 +44,6 @@ const criticalTemplateStyles = sourceTemplateCriticalStyles
   .trim();
 const criticalFontFaces =
   "@font-face{font-family:'Cormorant Hero';font-style:normal;font-weight:700;font-display:swap;src:url('/fonts/cormorant-garamond-hero.woff2') format('woff2')}@font-face{font-family:'DM Sans';font-style:normal;font-weight:300 700;font-display:swap;src:url('/fonts/dm-sans-latin-var.woff2') format('woff2')}";
-const criticalPortraitFontFace =
-  "@font-face{font-family:'Cormorant Portrait';font-style:italic;font-weight:300 700;font-display:swap;src:url('/fonts/cormorant-garamond-latin-italic-var.woff2') format('woff2')}";
 const darkTokenMatch = sourceStyles.match(/\.dark\s*\{([^}]+)\}/u);
 if (!darkTokenMatch?.[1]) {
   throw new Error('Unable to extract the critical dark-theme token block');
@@ -65,6 +63,8 @@ const collectManifestCss = (moduleKey, visited = new Set()) => {
     ...(entry.imports ?? []).flatMap((importKey) => collectManifestCss(importKey, visited)),
   ];
 };
+/** How many top sections get their styles inlined: the hero and the one that can peek in under it. */
+const CRITICAL_SECTIONS = 2;
 const beasties = new Beasties({
   path: distRoot,
   publicPath: '/',
@@ -167,24 +167,41 @@ for (const htmlPath of htmlFiles) {
     }
   }
 
-  // Beasties is selector-based rather than viewport-aware. Limit its matching
-  // surface to the fixed navigation and the first visible section so each
-  // route gets only the CSS needed for an immediately styled first paint.
-  // The full stylesheet remains available asynchronously for every rich
-  // transition, interaction and below-the-fold section.
+  // Beasties is selector-based rather than viewport-aware, so give it only the
+  // navigation and the sections the first screen can reach, and put the rest
+  // back afterwards. The ancestors stay in place: marking the sections as
+  // `data-beasties-container` instead made it skip every rule written from an
+  // ancestor (`.gd .gd-h1`, `#home .feed-hero__title`), and pages painted
+  // unstyled until the full stylesheets arrived.
+  const document = dom.window.document;
   const criticalRegions = [
-    dom.window.document.querySelector('#root nav.fixed.top-0'),
-    dom.window.document.querySelector('#root main section'),
-    dom.window.document.querySelector(
-      '#root main .viewport-layout--mobile section',
-    ),
-    dom.window.document.querySelector(
-      '#root main .viewport-layout--desktop section',
-    ),
-  ].filter(Boolean);
-  for (const region of criticalRegions) {
-    region.setAttribute('data-beasties-container', '');
-  }
+    document.querySelector('#root nav.fixed.top-0'),
+    ...document.querySelectorAll('#root main section'),
+  ].filter((region) => {
+    if (!region) return false;
+    if (region.matches('nav')) return true;
+    // A service page holds a phone and a desktop layout; each has its own top.
+    const layout = region.closest('.viewport-layout--mobile, .viewport-layout--desktop')
+      ?? region.closest('main');
+    const sections = [...layout.querySelectorAll('section')]
+      .filter((section) => !section.parentElement.closest('section'));
+    return sections.indexOf(region) >= 0 && sections.indexOf(region) < CRITICAL_SECTIONS;
+  });
+  const belowFold = [];
+  const setAside = (parent) => {
+    for (const child of [...parent.children]) {
+      if (criticalRegions.includes(child)) continue;
+      if (criticalRegions.some((region) => child.contains(region))) {
+        setAside(child);
+        continue;
+      }
+      const marker = document.createElement('x-below-fold');
+      marker.id = String(belowFold.length);
+      belowFold.push(child.outerHTML);
+      child.replaceWith(marker);
+    }
+  };
+  setAside(root);
 
   for (const script of dom.window.document.querySelectorAll('script[type="module"][src]')) {
     script.setAttribute('fetchpriority', 'low');
@@ -193,96 +210,70 @@ for (const htmlPath of htmlFiles) {
     'link[rel="preload"][href="/fonts/dm-sans-latin-var.woff2"]',
   );
   bodyFontPreload?.setAttribute('fetchpriority', 'high');
-  if (
-    bodyFontPreload &&
-    !dom.window.document.querySelector(
-      'link[rel="preload"][href="/fonts/cormorant-garamond-hero.woff2"]',
-    )
-  ) {
-    const brandFontPreload = dom.window.document.createElement('link');
-    brandFontPreload.rel = 'preload';
-    brandFontPreload.href = '/fonts/cormorant-garamond-hero.woff2';
-    brandFontPreload.as = 'font';
-    brandFontPreload.type = 'font/woff2';
-    brandFontPreload.crossOrigin = 'anonymous';
-    brandFontPreload.setAttribute('fetchpriority', 'high');
-    bodyFontPreload.insertAdjacentElement('afterend', brandFontPreload);
-  }
-  dom.window.document
-    .querySelector('link[rel="preload"][href="/fonts/cormorant-garamond-hero.woff2"]')
-    ?.setAttribute('fetchpriority', 'high');
-  if (
-    (route === '/' || route === '/en/') &&
-    bodyFontPreload &&
-    !dom.window.document.querySelector(
-      'link[rel="preload"][href="/fonts/cormorant-garamond-latin-italic-var.woff2"]',
-    )
-  ) {
-    const portraitFontPreload = dom.window.document.createElement('link');
-    portraitFontPreload.rel = 'preload';
-    portraitFontPreload.href = '/fonts/cormorant-garamond-latin-italic-var.woff2';
-    portraitFontPreload.as = 'font';
-    portraitFontPreload.type = 'font/woff2';
-    portraitFontPreload.crossOrigin = 'anonymous';
-    portraitFontPreload.setAttribute('fetchpriority', 'high');
-    bodyFontPreload.insertAdjacentElement('afterend', portraitFontPreload);
-  }
-  dom.window.document
-    .querySelector('link[rel="preload"][href="/fonts/cormorant-garamond-latin-italic-var.woff2"]')
-    ?.setAttribute('fetchpriority', 'high');
-
-  // Put each responsive hero crop in the preload scanner's first headful of
-  // bytes. Mutually exclusive media queries ensure the browser fetches only
-  // the same WebP candidate the picture element will display.
-  const heroImagePreloads = [];
-  if (route === '/' || route === '/en/') {
-    const leadPicture = dom.window.document.querySelector('picture[data-hero-lead]');
-    const leadSources = [...(leadPicture?.querySelectorAll('source[type="image/webp"]') ?? [])];
-    const leadImage = leadPicture?.querySelector('img');
-    for (const leadSource of leadSources) {
-      if (!leadImage) break;
-      const imageSrcset = leadSource.getAttribute('srcset') ?? '';
-      const firstImageSrc = imageSrcset.split(',')[0]?.trim().split(/\s+/u)[0];
-      heroImagePreloads.push({
-        href: firstImageSrc ?? leadImage.getAttribute('src') ?? '',
-        media: leadSource.getAttribute('media')
-          ?? '(min-width: 768px) and (max-width: 1023px)',
-        srcset: imageSrcset,
-        sizes: leadImage.getAttribute('sizes') ?? '100vw',
-      });
-    }
+  // Announce the hero image before the scripts and stylesheets. Each picture
+  // marked fetchpriority="high" gets a preload with its own first source, so
+  // the browser fetches the file it was going to show and nothing else.
+  const heroImagePreloads = [
+    ...dom.window.document.querySelectorAll('#root main img[fetchpriority="high"]'),
+  ].flatMap((image) => {
+    const source = image.closest('picture')?.querySelector('source[srcset]');
+    if (!source) return [];
+    return [{
+      type: source.getAttribute('type'),
+      media: source.getAttribute('media'),
+      srcset: source.getAttribute('srcset'),
+      sizes: source.getAttribute('sizes') ?? image.getAttribute('sizes') ?? '100vw',
+    }];
+  });
+  if (heroImagePreloads.length === 0 && (route === '/' || routeModule === 'src/components/ServiceLandingPage.tsx')) {
+    throw new Error(`No hero image to preload in ${relative}`);
   }
 
-  const inlined = await beasties.process(dom.serialize());
-  let withHeroPreloads = inlined;
-  if (heroImagePreloads.length) {
-    const inlinedDom = new JSDOM(inlined);
-    let insertionPoint = inlinedDom.window.document.head.querySelector('meta[name="viewport"]');
-    for (const preloadSpec of heroImagePreloads) {
-      const preload = inlinedDom.window.document.createElement('link');
-      preload.rel = 'preload';
-      preload.setAttribute('as', 'image');
-      preload.type = 'image/webp';
-      preload.href = preloadSpec.href;
-      preload.media = preloadSpec.media;
-      preload.setAttribute('imagesrcset', preloadSpec.srcset);
-      preload.setAttribute('imagesizes', preloadSpec.sizes);
-      preload.setAttribute('fetchpriority', 'high');
-      insertionPoint?.insertAdjacentElement('afterend', preload);
-      insertionPoint = preload;
-    }
-    withHeroPreloads = inlinedDom.serialize();
-  }
+  // Phones mount the tab bar right after hydration. Fetch its chunk alongside
+  // the entry instead of one round trip later.
+  const appShell = manifest['src/components/mobile/MobileAppShell.tsx'];
+  if (!appShell) throw new Error('MobileAppShell is missing from the build manifest');
+  const appShellPreload = dom.window.document.createElement('link');
+  appShellPreload.rel = 'modulepreload';
+  appShellPreload.setAttribute('crossorigin', '');
+  appShellPreload.setAttribute('href', `/${appShell.file}`);
+  appShellPreload.setAttribute('media', '(max-width: 767px)');
+  appShellPreload.setAttribute('fetchpriority', 'low');
+  dom.window.document.head.append(appShellPreload);
+
+  // Fetch the next page's HTML when a visitor shows intent on a link (hover on
+  // desktop, dwell or press on phones). Prefetch, not prerender: a prerendered
+  // page would run its analytics, entrance animations and hero timers before
+  // anyone sees it.
+  const speculationRules = dom.window.document.createElement('script');
+  speculationRules.type = 'speculationrules';
+  speculationRules.textContent = JSON.stringify({
+    prefetch: [{ where: { selector_matches: 'a[href^="/"]' }, eagerness: 'moderate' }],
+  });
+  dom.window.document.body.append(speculationRules);
+
+  const inlined = (await beasties.process(dom.serialize())).replace(
+    /<x-below-fold id="(\d+)"><\/x-below-fold>/gu,
+    (_marker, index) => belowFold[Number(index)],
+  );
+  if (inlined.includes('<x-below-fold')) throw new Error(`Below-fold markup lost in ${relative}`);
+  const heroPreloadTags = heroImagePreloads.map(({ type, media, srcset, sizes }) => {
+    const attributes = { type, media, imagesrcset: srcset, imagesizes: sizes, fetchpriority: 'high' };
+    const rendered = Object.entries(attributes)
+      .filter(([, value]) => value)
+      .map(([name, value]) => `${name}="${value.replaceAll('&', '&amp;').replaceAll('"', '&quot;')}"`);
+    return `<link rel="preload" as="image" ${rendered.join(' ')}>`;
+  }).join('');
+  const viewportMeta = /<meta name="viewport"[^>]*>/u;
+  if (!viewportMeta.test(inlined)) throw new Error(`Missing viewport meta in ${relative}`);
+  const withHeroPreloads = inlined.replace(viewportMeta, (tag) => `${tag}${heroPreloadTags}`);
   const routeCriticalStyles =
     routeModule === 'src/components/ServiceLandingPage.tsx'
       ? `<style data-critical-template>${criticalTemplateStyles}</style>`
       : '';
-  const routeCriticalFontFaces = route === '/' || route === '/en/'
-    ? `${criticalFontFaces}${criticalPortraitFontFace}`
-    : criticalFontFaces;
   const withCriticalTheme = withHeroPreloads.replace(
     '</head>',
-    `<style data-critical-fonts>${routeCriticalFontFaces}</style>${routeCriticalStyles}<style data-critical-theme>${criticalDarkTokens}</style></head>`,
+    `<style data-critical-fonts>${criticalFontFaces}</style>${routeCriticalStyles}<style data-critical-theme>${criticalDarkTokens}</style></head>`,
   );
   // Beasties uses an onload handler to activate deferred stylesheets. Fail the
   // build if its output ever changes without a matching, reviewed CSP hash.
