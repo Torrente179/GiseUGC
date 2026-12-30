@@ -15,6 +15,37 @@ type DeferredMountState = {
 
 let nextQueueSlotAt = 0;
 
+/**
+ * Runs `callback` once the hero image (the page's one eager, high-priority
+ * image) has finished, or at the first sign the visitor is moving on. A section
+ * below the fold otherwise starts its posters and hls.js the moment the page
+ * hydrates, and on a slow connection they take bandwidth from the hero.
+ */
+const afterHeroImage = (callback: () => void): (() => void) => {
+  const hero = Array.from(
+    document.querySelectorAll<HTMLImageElement>('main img[fetchpriority="high"]'),
+  ).find((image) => image.getClientRects().length > 0);
+  if (!hero || hero.complete || window.scrollY > 0) {
+    callback();
+    return () => {};
+  }
+
+  const windowEvents = ['scroll', 'touchstart', 'pointerdown', 'wheel', 'keydown'] as const;
+  const stop = () => {
+    hero.removeEventListener('load', run);
+    hero.removeEventListener('error', run);
+    windowEvents.forEach((name) => window.removeEventListener(name, run));
+  };
+  const run = () => {
+    stop();
+    callback();
+  };
+  hero.addEventListener('load', run);
+  hero.addEventListener('error', run);
+  windowEvents.forEach((name) => window.addEventListener(name, run, { passive: true }));
+  return stop;
+};
+
 // Sections that have been mounted at least once survive SPA navigation.
 // When the user returns to a page, sections render immediately instead of
 // cycling through skeleton → lazy-load → reveal.
@@ -78,12 +109,14 @@ export const useDeferredMount = ({
       return undefined;
     }
 
+    let stopWaiting = () => {};
+
     const observer = new IntersectionObserver(
       (entries) => {
         const entry = entries[0];
         if (!entry?.isIntersecting) return;
         observer.disconnect();
-        scheduleMount();
+        stopWaiting = afterHeroImage(scheduleMount);
       },
       { rootMargin },
     );
@@ -92,6 +125,7 @@ export const useDeferredMount = ({
 
     return () => {
       observer.disconnect();
+      stopWaiting();
       if (timeoutRef.current !== null) {
         window.clearTimeout(timeoutRef.current);
         timeoutRef.current = null;
