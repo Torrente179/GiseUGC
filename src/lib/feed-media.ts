@@ -409,7 +409,7 @@ export const warmReelHead = (slug: string | undefined) => {
 
 /** The same, at once: the mouse button is down on the reel's card. */
 export const loadReelHead = (slug: string | undefined) => {
-  if (slug) void prefetchStreamHead(slug);
+  if (slug) void prefetchStreamHead(slug, true);
 };
 
 /**

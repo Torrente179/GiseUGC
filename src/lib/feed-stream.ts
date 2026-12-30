@@ -197,7 +197,7 @@ class StreamHead {
 
 /**
  * Heads loaded ahead for reels the visitor may open, kept so that a rotating
- * card does not download them again every turn. The oldest go first.
+ * card does not download them again every turn.
  */
 const spareHeads = new Map<string, StreamHead>();
 const SPARE_HEAD_BYTES = 16 * 1024 * 1024;
@@ -209,10 +209,12 @@ const playlistFor = (slug: string, codec: StreamCodec) => playlists[slug]?.[code
 const startHead = (src: string, playlist: CompactPlaylist) => new StreamHead(streamFile(src), playlist);
 
 /**
- * Loads a reel's opening into memory, for the reel a tap would open.
+ * Loads a reel's opening into memory, for the reel a tap would open. When
+ * memory is full it does nothing, so a card left turning stops downloading;
+ * with `makeRoom` (the tap is coming) the oldest heads go instead.
  * Settles when the download is over.
  */
-export const prefetchStreamHead = async (slug: string) => {
+export const prefetchStreamHead = async (slug: string, makeRoom = false) => {
   if (!(await loadHls())) return;
   const codec = streamCodecFor(slug);
   const playlist = codec && playlistFor(slug, codec);
@@ -220,17 +222,19 @@ export const prefetchStreamHead = async (slug: string) => {
   const src = feedStreamSrc(slug, codec);
   let head = spareHeads.get(src);
   if (!head) {
-    head = startHead(src, playlist);
-    spareHeads.set(src, head);
-    let total = 0;
+    const [init, sizes] = playlist;
+    let total = sizes.slice(0, HEAD_SEGMENTS).reduce((sum, size) => sum + size, init);
     spareHeads.forEach(({ bytes }) => {
       total += bytes;
     });
+    if (total > SPARE_HEAD_BYTES && !makeRoom) return;
     for (const [other, { bytes }] of spareHeads) {
-      if (total <= SPARE_HEAD_BYTES || other === src) break;
+      if (total <= SPARE_HEAD_BYTES) break;
       dropHead(other);
       total -= bytes;
     }
+    head = startHead(src, playlist);
+    spareHeads.set(src, head);
   }
   await head.done.catch(() => {
     if (spareHeads.get(src) === head) spareHeads.delete(src);

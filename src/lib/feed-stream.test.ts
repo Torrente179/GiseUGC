@@ -326,6 +326,28 @@ describe('feed streams', () => {
     });
   });
 
+  it('stops loading openings ahead once memory is full, except for a tap', async () => {
+    withMediaSource(true);
+    const { stream } = await load();
+    const { FEED_PLAYLISTS } = await import('@/data/feed-playlists');
+    let asked = 0;
+    let bytes = 0;
+    vi.stubGlobal('fetch', vi.fn(async (_url: string, { headers }: { headers: { Range: string } }) => {
+      const size = Number(headers.Range.split('-')[1]) + 1;
+      asked += 1;
+      bytes += size;
+      return new Response(new Uint8Array(size), { status: 206 });
+    }));
+    const slugs = Object.keys(FEED_PLAYLISTS);
+    for (const slug of slugs) await stream.prefetchStreamHead(slug);
+    const first = asked;
+    expect(bytes).toBeLessThanOrEqual(16 * 1024 * 1024);
+    for (const slug of slugs) await stream.prefetchStreamHead(slug);
+    expect(asked).toBe(first);
+    for (const slug of slugs) await stream.prefetchStreamHead(slug, true);
+    expect(asked).toBeGreaterThan(first);
+  });
+
   it('holds the reels around the one on screen until its opening is in', async () => {
     withMediaSource(true);
     const { stream, media } = await load();
