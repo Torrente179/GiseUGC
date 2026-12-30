@@ -177,9 +177,16 @@ describe('feed media', () => {
     let revoke: ReturnType<typeof vi.fn<(url: string) => void>>;
     let made = 0;
 
+    /** Asks for a loop and lets the card's turn settle, which starts it. */
+    const warm = (media: FeedMediaModule, url: string | undefined) => {
+      media.warmFeedVideo(url);
+      vi.advanceTimersByTime(300);
+    };
+
     beforeEach(() => {
+      vi.useFakeTimers();
       made = 0;
-      fetchMock = vi.fn(async () => ({ ok: true, blob: async () => new Blob([new Uint8Array(30 * 1024 * 1024)]) }));
+      fetchMock = vi.fn(async () => ({ ok: true, status: 200, blob: async () => new Blob([new Uint8Array(30 * 1024 * 1024)]) }));
       vi.stubGlobal('fetch', fetchMock);
       revoke = vi.fn<(url: string) => void>();
       URL.createObjectURL = vi.fn(() => `blob:loop-${(made += 1)}`);
@@ -187,13 +194,15 @@ describe('feed media', () => {
     });
 
     afterEach(() => {
+      vi.useRealTimers();
       vi.unstubAllGlobals();
     });
 
     it('downloads a loop once and plays it from memory', async () => {
-      const { warmFeedVideo, holdFeedPreview, pendingFeedPreview } = await loadFeedMedia(false);
-      warmFeedVideo(preview(slugA));
-      warmFeedVideo(preview(slugA));
+      const media = await loadFeedMedia(false);
+      const { holdFeedPreview, pendingFeedPreview } = media;
+      warm(media, preview(slugA));
+      warm(media, preview(slugA));
       expect(holdFeedPreview(preview(slugA))).toBeNull();
       await pendingFeedPreview(preview(slugA));
       expect(fetchMock).toHaveBeenCalledTimes(1);
@@ -201,39 +210,94 @@ describe('feed media', () => {
     });
 
     it('only warms preview loops, never whole reels', async () => {
-      const { warmFeedVideo } = await loadFeedMedia(false);
-      warmFeedVideo(`${BASE}/${slugA}/avc.mp4`);
-      warmFeedVideo(undefined);
+      const media = await loadFeedMedia(false);
+      warm(media, `${BASE}/${slugA}/avc.mp4`);
+      warm(media, undefined);
       expect(fetchMock).not.toHaveBeenCalled();
     });
 
     it('lets the oldest unused loop go past the budget, never one on screen', async () => {
-      const { warmFeedVideo, holdFeedPreview, releaseFeedPreview, pendingFeedPreview } = await loadFeedMedia(false);
-      warmFeedVideo(preview(slugA));
+      const media = await loadFeedMedia(false);
+      const { holdFeedPreview, releaseFeedPreview, pendingFeedPreview } = media;
+      warm(media, preview(slugA));
       await pendingFeedPreview(preview(slugA));
       expect(holdFeedPreview(preview(slugA))).toBe('blob:loop-1');
 
-      warmFeedVideo(preview(slugB));
+      warm(media, preview(slugB));
       await pendingFeedPreview(preview(slugB));
-      warmFeedVideo(preview(slugC));
+      warm(media, preview(slugC));
       await pendingFeedPreview(preview(slugC));
       // 90 MB against a 64 MB budget: A is on screen, so B goes.
       expect(revoke).toHaveBeenCalledWith('blob:loop-2');
       expect(revoke).not.toHaveBeenCalledWith('blob:loop-1');
 
       releaseFeedPreview(preview(slugA));
-      warmFeedVideo(preview(slugD));
+      warm(media, preview(slugD));
       await pendingFeedPreview(preview(slugD));
       expect(revoke).toHaveBeenCalledWith('blob:loop-1');
     });
 
     it('forgets a loop that failed to download, so it can stream', async () => {
       fetchMock.mockImplementationOnce(async () => ({ ok: false, status: 404 }));
-      const { warmFeedVideo, holdFeedPreview, pendingFeedPreview } = await loadFeedMedia(false);
-      warmFeedVideo(preview(slugA));
+      const media = await loadFeedMedia(false);
+      const { holdFeedPreview, pendingFeedPreview } = media;
+      warm(media, preview(slugA));
       await pendingFeedPreview(preview(slugA));
       expect(holdFeedPreview(preview(slugA))).toBeNull();
       expect(pendingFeedPreview(preview(slugA))).toBeNull();
+    });
+
+    /** A player on screen with this much of a 6 s loop buffered. */
+    const player = (seconds: number, currentTime = 0) => {
+      const video = document.createElement('video');
+      const state = { seconds, currentTime };
+      Object.defineProperties(video, {
+        buffered: { get: () => ({ length: state.seconds ? 1 : 0, end: () => state.seconds }) },
+        currentTime: { get: () => state.currentTime },
+        duration: { get: () => 6 },
+      });
+      return { video, state };
+    };
+
+    it('waits for the loop on screen, then loads the next one', async () => {
+      const media = await loadFeedMedia(false);
+      const { video, state } = player(0.5);
+      media.trackStreamingLoop(video);
+      warm(media, preview(slugA));
+      expect(fetchMock).not.toHaveBeenCalled();
+
+      state.seconds = 6;
+      video.dispatchEvent(new Event('progress'));
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock.mock.calls[0][1].headers).toBeUndefined();
+    });
+
+    it('loads only the opening of the next loop while the one on screen stays hungry', async () => {
+      const media = await loadFeedMedia(false);
+      const { video, state } = player(1.5, 1.2);
+      const opening = 1024 * 1024;
+      const answer = (status: number, bytes: number) =>
+        new Response(new Uint8Array(bytes), { status, headers: { 'content-length': String(bytes) } });
+      fetchMock.mockImplementationOnce(async () => answer(206, opening)).mockImplementationOnce(async () => answer(206, 500));
+      const end = media.trackStreamingLoop(video);
+      warm(media, preview(slugA));
+      expect(fetchMock.mock.calls[0][1].headers).toEqual({ Range: `bytes=0-${opening - 1}` });
+      await vi.waitFor(() => {
+        video.dispatchEvent(new Event('timeupdate'));
+        expect(media.pendingFeedPreview(preview(slugA))).not.toBeNull();
+      });
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+
+      state.seconds = 6;
+      await vi.waitFor(() => {
+        video.dispatchEvent(new Event('progress'));
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+      });
+      expect(fetchMock.mock.calls[1][1].headers).toEqual({ Range: `bytes=${opening}-` });
+      await media.pendingFeedPreview(preview(slugA));
+      const blob = vi.mocked(URL.createObjectURL).mock.calls[0][0] as Blob;
+      expect(blob.size).toBe(opening + 500);
+      end();
     });
   });
 });

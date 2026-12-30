@@ -116,3 +116,20 @@ export const buildFmp4Playlist = (file, uri) => {
   ].join('\n');
   return { text, segments: segments.length, duration: videoEnd, initBytes: moov.end, firstBytes: segments[0].length };
 };
+
+/**
+ * The playlist's numbers, for src/data/feed-playlists.ts: the init segment's
+ * size, then each segment's size and its duration in microseconds. Segments
+ * follow each other without gaps, so sizes give the offsets.
+ */
+export const compactPlaylist = (text) => {
+  const init = Number(/BYTERANGE="(\d+)@0"/u.exec(text)[1]);
+  const durations = [...text.matchAll(/#EXTINF:([\d.]+),/gu)].map((m) => Math.round(Number(m[1]) * 1e6));
+  let end = init;
+  const sizes = [...text.matchAll(/#EXT-X-BYTERANGE:(\d+)@(\d+)/gu)].map((m) => {
+    if (Number(m[2]) !== end) throw new Error(`Segment at ${m[2]}, expected ${end}`);
+    end += Number(m[1]);
+    return Number(m[1]);
+  });
+  return [init, sizes, durations];
+};

@@ -1,11 +1,12 @@
 import { useEffect, useState } from 'react';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { Link } from 'react-router-dom';
 import type { FeaturedExample, ServicePageContent } from '@/data/service-pages';
 import type { ServiceHeroReview } from '@/data/landing-route-types';
 import { getPosterVariantSrc, type ReelClip } from '@/data/portfolio-clips';
 import { SITE_PROOF } from '@/data/site-proof';
 import { getHomePath, getHubPath, type SiteLocale } from '@/lib/locale-path';
-import { resolveFeedSource, warmFeedVideo } from '@/lib/feed-media';
+import { getClipFeedMedia, loadReelHead, resolveFeedSource, warmFeedVideo, warmReelHead } from '@/lib/feed-media';
 import PretextLineReveal from '@/components/motion/PretextLineReveal';
 import AutoplayPreviewVideo from '@/components/media/AutoplayPreviewVideo';
 import ResponsivePosterImage from '@/components/media/ResponsivePosterImage';
@@ -51,6 +52,22 @@ type HeroProps = {
  */
 const showsRating = (page: ServicePageContent) => Boolean(page.geoFact);
 
+/**
+ * Loads ahead for the example on the card, once its own loop has what it
+ * needs: the loop that shows next, then the opening of the reel a tap opens.
+ * Both layouts are in the page at once, so only the one on screen may ask.
+ */
+const useLoadAhead = (examples: HeroExample[], active: number, enabled: boolean) => {
+  useEffect(() => {
+    if (!enabled) return;
+    const current = examples[active];
+    if (examples.length > 1) {
+      warmFeedVideo(resolveFeedSource(examples[(active + 1) % examples.length].clip.previewSrc)?.src);
+    }
+    if (current) warmReelHead(getClipFeedMedia(current.clip)?.slug);
+  }, [active, enabled, examples]);
+};
+
 /** How long each example stays on the phone card: the length of its preview loop. */
 const STORY_MS = 6000;
 
@@ -79,7 +96,9 @@ const proofLine = (labels: HeroLabels) =>
 
 export const ServiceHeroDesktop = ({ page, locale, labels, examples, review, mediaIntent, theaterOpen, onOpen }: HeroProps) => {
   const [active, setActive] = useState(0);
+  const isPhone = useIsMobile();
   const item = examples[active] ?? examples[0];
+  useLoadAhead(examples, active, !isPhone && mediaIntent && !theaterOpen);
 
   return (
     <section className="svh">
@@ -143,6 +162,9 @@ export const ServiceHeroDesktop = ({ page, locale, labels, examples, review, med
               type="button"
               className="svh-frame"
               aria-label={`${labels.openSample}: ${item.example.title}`}
+              onPointerDown={(event) => {
+                if (event.pointerType === 'mouse') loadReelHead(getClipFeedMedia(item.clip)?.slug);
+              }}
               onClick={() => onOpen(active)}
             >
               <span key={item.clip.id} className="svh-frame-swap">
@@ -210,6 +232,7 @@ export const ServiceHeroDesktop = ({ page, locale, labels, examples, review, med
 
 export const ServiceHeroMobile = ({ page, locale, labels, examples, mediaIntent, theaterOpen, onOpen }: HeroProps) => {
   const [active, setActive] = useState(0);
+  const isPhone = useIsMobile();
   const count = examples.length;
   const item = examples[active] ?? examples[0];
 
@@ -222,12 +245,7 @@ export const ServiceHeroMobile = ({ page, locale, labels, examples, mediaIntent,
     return () => window.clearTimeout(timer);
   }, [active, count, theaterOpen]);
 
-  // Buffer the next example's loop so the hand-over is instant.
-  useEffect(() => {
-    if (!mediaIntent || count < 2) return;
-    const next = examples[(active + 1) % count];
-    warmFeedVideo(resolveFeedSource(next?.clip.previewSrc)?.src);
-  }, [active, count, examples, mediaIntent]);
+  useLoadAhead(examples, active, isPhone && mediaIntent && !theaterOpen);
 
   return (
     <section className="svm">

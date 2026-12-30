@@ -1,4 +1,6 @@
 import type HlsType from 'hls.js/light';
+import type { HlsConfig, Loader, LoaderCallbacks, LoaderConfiguration, LoaderContext } from 'hls.js/light';
+import type { CompactPlaylist, FEED_PLAYLISTS } from '@/data/feed-playlists';
 import { FEED_MEDIA_VERSION } from '@/data/feed-renditions';
 import { FEED_STREAM_VERSION, FEED_STREAMS } from '@/data/feed-streams';
 import { R2_MEDIA_BASE_URL } from '@/data/portfolio-clips';
@@ -20,6 +22,10 @@ import { R2_MEDIA_BASE_URL } from '@/data/portfolio-clips';
  *     stays bounded all the same: ManagedMediaSource lets iOS evict under
  *     pressure, and a reel that leaves the screen is cut back to its head
  *     (FeedPlayerPool.acquire).
+ *
+ * A stream starts in one request, not three in a row: the playlists ship with
+ * the site (src/data/feed-playlists.ts), and the init segment comes in the same
+ * range request as the first segment (StreamHead).
  *
  * Measured in WebKit at 20 Mbps: a reel whose head was loaded starts in
  * ~0.16 s, where the same file as a plain <video> took 1.2 s (3 Mbps reel) to
@@ -74,13 +80,260 @@ export const feedStreamSrc = (slug: string, codec: StreamCodec) =>
   `${R2_MEDIA_BASE_URL}/videos/feed/${FEED_MEDIA_VERSION}/${slug}/${FEED_STREAM_VERSION}/${codec}.m3u8`;
 
 let hlsModule: Promise<HlsConstructor | null> | null = null;
+let playlists: typeof FEED_PLAYLISTS = {};
 
-/** hls.js, once per page; `null` where Media Source is missing. */
+/** hls.js and the playlists, once per page; `null` where Media Source is missing. */
 export const loadHls = () => {
-  hlsModule ??= import('hls.js/light')
-    .then(({ default: Hls }) => (Hls.isSupported() ? Hls : null))
+  hlsModule ??= Promise.all([
+    import('hls.js/light'),
+    // Without them every stream fetches its playlist from R2.
+    import('@/data/feed-playlists').then((data) => {
+      playlists = data.FEED_PLAYLISTS;
+    }, () => undefined),
+  ])
+    .then(([{ default: Hls }]) => (Hls.isSupported() ? Hls : null))
     .catch(() => null);
   return hlsModule;
+};
+
+/** The .m3u8 that scripts/lib/fmp4-playlist.mjs wrote to R2, word for word. */
+export const expandPlaylist = ([init, sizes, durations]: CompactPlaylist, uri: string) => {
+  let offset = init;
+  const segments = sizes.flatMap((size, index) => {
+    const lines = [`#EXTINF:${(durations[index] / 1e6).toFixed(6)},`, `#EXT-X-BYTERANGE:${size}@${offset}`, uri];
+    offset += size;
+    return lines;
+  });
+  return [
+    '#EXTM3U',
+    '#EXT-X-VERSION:7',
+    `#EXT-X-TARGETDURATION:${Math.ceil(Math.max(...durations) / 1e6)}`,
+    '#EXT-X-PLAYLIST-TYPE:VOD',
+    '#EXT-X-MEDIA-SEQUENCE:0',
+    `#EXT-X-MAP:URI="${uri}",BYTERANGE="${init}@0"`,
+    ...segments,
+    '#EXT-X-ENDLIST',
+    '',
+  ].join('\n');
+};
+
+/** Gives up on a stalled head; hls.js then loads the parts itself, with retries. */
+const HEAD_TIMEOUT_MS = 20_000;
+
+/**
+ * A stream's init segment and first segment in one range request. The init
+ * part is handed over as soon as it is in, the first segment when complete.
+ */
+class StreamHead {
+  readonly init: Promise<ArrayBuffer>;
+  readonly first: Promise<ArrayBuffer>;
+  loaded = false;
+  private readonly controller = new AbortController();
+
+  constructor(url: string, readonly initBytes: number, readonly bytes: number) {
+    let initIn!: (data: ArrayBuffer) => void;
+    let initFailed!: (error: unknown) => void;
+    this.init = new Promise((resolve, reject) => {
+      initIn = resolve;
+      initFailed = reject;
+    });
+    this.first = this.download(url, initIn);
+    this.first.catch(initFailed);
+    this.init.catch(() => undefined);
+  }
+
+  private async download(url: string, initIn: (data: ArrayBuffer) => void) {
+    const timeout = globalThis.setTimeout(() => this.controller.abort(), HEAD_TIMEOUT_MS);
+    try {
+      const response = await fetch(url, {
+        credentials: 'omit',
+        headers: { Range: `bytes=0-${this.bytes - 1}` },
+        signal: this.controller.signal,
+      });
+      if (response.status !== 206 || !response.body) throw new Error(`Head: ${response.status}`);
+      const reader = response.body.getReader();
+      const init = new Uint8Array(this.initBytes);
+      const first = new Uint8Array(this.bytes - this.initBytes);
+      let loaded = 0;
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        const inInit = Math.min(Math.max(this.initBytes - loaded, 0), value.length);
+        if (inInit) {
+          init.set(value.subarray(0, inInit), loaded);
+          if (loaded + inInit === this.initBytes) initIn(init.buffer);
+        }
+        first.set(value.subarray(inInit), loaded + inInit - this.initBytes);
+        loaded += value.length;
+      }
+      if (loaded !== this.bytes) throw new Error(`Head: ${loaded} of ${this.bytes} bytes`);
+      this.loaded = true;
+      return first.buffer;
+    } finally {
+      globalThis.clearTimeout(timeout);
+    }
+  }
+
+  abort() {
+    this.controller.abort();
+  }
+}
+
+/**
+ * Heads loaded ahead for reels the visitor may open, kept so that a rotating
+ * card does not download them again every turn. The oldest go first.
+ */
+const spareHeads = new Map<string, StreamHead>();
+const SPARE_HEAD_BYTES = 12 * 1024 * 1024;
+
+const streamFile = (src: string) => src.replace(/m3u8$/u, 'mp4');
+
+const playlistFor = (slug: string, codec: StreamCodec) => playlists[slug]?.[codec];
+
+const startHead = (src: string, [init, sizes]: CompactPlaylist) => new StreamHead(streamFile(src), init, init + sizes[0]);
+
+/**
+ * Loads a reel's opening second into memory, for the reel a tap would open.
+ * Settles when the download is over.
+ */
+export const prefetchStreamHead = async (slug: string) => {
+  if (!(await loadHls())) return;
+  const codec = streamCodecFor(slug);
+  const playlist = codec && playlistFor(slug, codec);
+  if (!playlist) return;
+  const src = feedStreamSrc(slug, codec);
+  let head = spareHeads.get(src);
+  if (!head) {
+    head = startHead(src, playlist);
+    spareHeads.set(src, head);
+    let total = 0;
+    spareHeads.forEach(({ bytes }) => {
+      total += bytes;
+    });
+    for (const [other, { bytes }] of spareHeads) {
+      if (total <= SPARE_HEAD_BYTES || other === src) break;
+      dropHead(other);
+      total -= bytes;
+    }
+  }
+  await head.first.catch(() => {
+    if (spareHeads.get(src) === head) spareHeads.delete(src);
+  });
+};
+
+const dropHead = (src: string) => {
+  spareHeads.get(src)?.abort();
+  spareHeads.delete(src);
+};
+
+/** Stops heads still loading, except this reel's: it is the one on screen. */
+export const stopOtherHeads = (slug: string | undefined) => {
+  spareHeads.forEach((head, src) => {
+    if (!head.loaded && !(slug && src.includes(`/${slug}/`))) dropHead(src);
+  });
+};
+
+/** Frees the heads loaded ahead (the page is leaving). */
+export const dropStreamHeads = () => {
+  [...spareHeads.keys()].forEach(dropHead);
+};
+
+/** hls.js loaders that answer from the shipped playlist and the stream's head. */
+const createLoaders = (Hls: HlsConstructor, src: string, playlist: CompactPlaylist) => {
+  const file = streamFile(src);
+  const uri = file.slice(file.lastIndexOf('/') + 1);
+  const [initBytes, sizes] = playlist;
+  let head: StreamHead | null = spareHeads.get(src) ?? null;
+  // hls.js may rewrite a segment's timestamps in place; a kept head stays as is.
+  const handOver = (from: StreamHead, part: Promise<ArrayBuffer>) =>
+    spareHeads.get(src) === from ? part.then((data) => data.slice(0)) : part;
+
+  /** What this request can be answered with, or `null` to send it as usual. */
+  const answer = (context: LoaderContext): Promise<string | ArrayBuffer> | null => {
+    if (context.url === src) return Promise.resolve(expandPlaylist(playlist, uri));
+    if (context.rangeStart === 0 && context.rangeEnd === initBytes) {
+      head ??= startHead(src, playlist);
+      return handOver(head, head.init);
+    }
+    if (head && context.rangeStart === initBytes && context.rangeEnd === initBytes + sizes[0]) {
+      const first = handOver(head, head.first);
+      // Media Source has it from here on; a refetch goes to the browser cache.
+      head = null;
+      return first;
+    }
+    return null;
+  };
+
+  const Base = Hls.DefaultConfig.loader;
+  class HeadLoader implements Loader<LoaderContext> {
+    private readonly inner: Loader<LoaderContext>;
+    private cancel: (() => void) | null = null;
+    readonly stats: Loader<LoaderContext>['stats'];
+    context: LoaderContext | null = null;
+
+    constructor(config: HlsConfig) {
+      this.inner = new Base(config);
+      this.stats = this.inner.stats;
+    }
+
+    load(context: LoaderContext, config: LoaderConfiguration, callbacks: LoaderCallbacks<LoaderContext>) {
+      this.context = context;
+      const pending = answer(context);
+      if (!pending) {
+        this.inner.load(context, config, callbacks);
+        return;
+      }
+      const start = performance.now();
+      let live = true;
+      this.cancel = () => {
+        live = false;
+        this.cancel = null;
+        this.stats.aborted = true;
+        callbacks.onAbort?.(this.stats, context, null);
+      };
+      pending.then(
+        (data) => {
+          if (!live) return;
+          this.cancel = null;
+          const now = performance.now();
+          const size = typeof data === 'string' ? data.length : data.byteLength;
+          Object.assign(this.stats, { loaded: size, total: size });
+          Object.assign(this.stats.loading, { start, first: now, end: now });
+          callbacks.onSuccess({ url: context.url, data, code: 200 }, this.stats, context, null);
+        },
+        () => {
+          if (!live) return;
+          // The head failed: hls.js loads this part itself, with its retries.
+          this.cancel = null;
+          head = null;
+          this.inner.load(context, config, callbacks);
+        },
+      );
+    }
+
+    abort() {
+      if (this.cancel) this.cancel();
+      else this.inner.abort();
+    }
+
+    destroy() {
+      this.cancel?.();
+      this.inner.destroy();
+    }
+
+    getCacheAge() {
+      return this.inner.getCacheAge?.() ?? null;
+    }
+
+    getResponseHeader(name: string) {
+      return this.inner.getResponseHeader?.(name) ?? null;
+    }
+  }
+
+  const abort = () => {
+    if (head && spareHeads.get(src) !== head) head.abort();
+  };
+  return { loader: HeadLoader, abort };
 };
 
 /** One reel's stream on one pooled <video>. */
@@ -90,14 +343,21 @@ export class FeedStream {
   private held = false;
   /** Has played: buffers PLAYING_SECONDS ahead from then on. */
   private started = false;
+  private readonly abortHead: () => void;
 
   constructor(
     Hls: HlsConstructor,
     private readonly video: HTMLVideoElement,
-    src: string,
+    slug: string,
+    codec: StreamCodec,
     onFailure: () => void,
   ) {
+    const src = feedStreamSrc(slug, codec);
+    const playlist = playlistFor(slug, codec);
+    const loaders = playlist ? createLoaders(Hls, src, playlist) : null;
+    this.abortHead = loaders?.abort ?? (() => undefined);
     this.hls = new Hls({
+      ...(loaders ? { loader: loaders.loader } : {}),
       // The site's CSP has no worker-src for blob: workers, and fMP4 needs
       // no transmuxing, so the main thread does the little there is.
       enableWorker: false,
@@ -152,6 +412,14 @@ export class FeedStream {
     return true;
   }
 
+  /** Has enough of its opening for playback to start at once. */
+  get headLoaded() {
+    const { buffered, duration } = this.video;
+    if (!buffered.length) return false;
+    const end = buffered.end(buffered.length - 1);
+    return end >= HEAD_SECONDS / 2 || duration - end < 0.25;
+  }
+
   /** Lets the stream load, or holds it while another reel needs the connection. */
   setLoading(loading: boolean) {
     if (loading === !this.held) return;
@@ -162,5 +430,6 @@ export class FeedStream {
   destroy() {
     this.video.removeEventListener('playing', this.bufferAhead);
     this.hls.destroy();
+    this.abortHead();
   }
 }

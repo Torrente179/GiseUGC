@@ -1,11 +1,14 @@
 import { R2_MEDIA_BASE_URL } from '@/data/portfolio-clips';
 import { FEED_MEDIA, FEED_MEDIA_VERSION, type FeedRendition } from '@/data/feed-renditions';
+import type { GrowingFile } from '@/lib/progressive-loop';
 import { getConnectionProfile } from '@/lib/media-playback-scheduler';
 import {
+  dropStreamHeads,
   FeedStream,
-  feedStreamSrc,
   loadHls,
   markStreamFailed,
+  prefetchStreamHead,
+  stopOtherHeads,
   streamCodecFor,
   type HlsConstructor,
 } from '@/lib/feed-stream';
@@ -141,11 +144,23 @@ export const resolveFeedSource = (src?: string, hlsSrc?: string) => {
   return { media, kind: parsed.kind, src: feedVideoSrc(media, parsed.kind) };
 };
 
+type Download = {
+  controller: AbortController;
+  /** What is in so far; there from the first bytes on. */
+  file?: GrowingFile;
+  /** The rest of the file: when it began, and how long the file is. */
+  rest?: { startedAt: number; from: number; total: number };
+  /** Set while only the opening is in: call it to fetch the rest. */
+  resume?: () => void;
+};
+
 type PreviewEntry = {
   /** The loop as a blob: URL once it has downloaded. */
   objectUrl?: string;
   bytes: number;
   pending?: Promise<void>;
+  /** The download in progress. */
+  download?: Download;
   /** Players showing it right now; an entry in use is never revoked. */
   users: number;
   usedAt: number;
@@ -168,10 +183,197 @@ const trimPreviews = (budget = PREVIEW_CACHE_BYTES) => {
   }
 };
 
+/*
+ * One connection, one order: the video on screen first, then the loop that
+ * shows next, then the opening second of the reel a tap would open. Loading
+ * them side by side made each start late (measured at 20 Mbps: a service
+ * page's first loop stalled 3-5 times while the next one downloaded beside it).
+ */
+
+/** A loop on screen needs the connection until it has this much ahead. */
+const LOOP_AHEAD_SECONDS = 3;
+/** A download this close to done is worth waiting for, or finishing. */
+const NEARLY_DONE_MS = 250;
+/**
+ * The next loop's opening, loaded even while the loop on screen is hungry (one
+ * of 20 Mbps on a slower link always is), so the turn still starts at once.
+ */
+const OPENING_BYTES = 1024 * 1024;
+/** The loop on screen has played this long before the opening may load. */
+const OPENING_AFTER_SECONDS = 1;
+/** A new player has asked for its video by then. */
+const SETTLE_MS = 250;
+
+/** Loops on screen that play from the network, not from memory. */
+const streamingLoops = new Set<HTMLVideoElement>();
+const LOOP_EVENTS = ['progress', 'timeupdate', 'canplaythrough', 'suspend'] as const;
+/** What loads next once the connection is free; only the latest of each. */
+const waiting: { loop?: string; head?: string } = {};
+let headLoading = false;
+
+const needsConnection = (video: HTMLVideoElement) => {
+  const { buffered, currentTime, duration, networkState, readyState } = video;
+  // The browser has stopped fetching: it holds all it wants.
+  if (networkState === HTMLMediaElement.NETWORK_IDLE && readyState >= HTMLMediaElement.HAVE_FUTURE_DATA) return false;
+  if (!buffered.length) return true;
+  const end = buffered.end(buffered.length - 1);
+  return end - currentTime < LOOP_AHEAD_SECONDS && !(duration - end < 0.25);
+};
+
+const openingMayLoad = () =>
+  ![...livePools].some((pool) => pool.hungry) &&
+  [...streamingLoops].every((video) => video.currentTime >= OPENING_AFTER_SECONDS || !needsConnection(video));
+
+const screenNeedsConnection = () =>
+  [...streamingLoops].some(needsConnection) || [...livePools].some((pool) => pool.hungry);
+
+const nearlyDone = ({ download }: PreviewEntry) => {
+  if (!download?.rest || !download.file) return false;
+  const { startedAt, from, total } = download.rest;
+  const got = download.file.loaded - from;
+  return got > 0 && ((total - download.file.loaded) / got) * (performance.now() - startedAt) < NEARLY_DONE_MS;
+};
+
+/** progressive-loop.ts, fetched along with the first loop that loads ahead. */
+let playWhileLoading: typeof import('@/lib/progressive-loop').playWhileLoading | null = null;
+
+const downloadPreview = async (url: string, download: Download, openingFirst: boolean) => {
+  const { signal } = download.controller;
+  const request = async (range?: string) => {
+    const response = await fetch(url, { mode: 'cors', credentials: 'omit', signal, ...(range ? { headers: { Range: range } } : {}) });
+    if (!response.ok) throw new Error(String(response.status));
+    return response;
+  };
+  /** Reads a response into the file, after what is already there. */
+  const read = async (response: Response) => {
+    const from = download.file?.loaded ?? 0;
+    const total = from + Number(response.headers?.get('content-length'));
+    const startedAt = performance.now();
+    const data = new Uint8Array(total);
+    if (download.file) data.set(download.file.data);
+    const file: GrowingFile = download.file ?? { data, loaded: 0, onProgress: new Set() };
+    file.data = data;
+    download.file = file;
+    if (from || !openingFirst) download.rest = { startedAt, from, total };
+    const reader = response.body!.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      data.set(value, file.loaded);
+      file.loaded += value.length;
+      file.onProgress.forEach((report) => report());
+    }
+    if (file.loaded !== total) throw new Error(`${file.loaded} of ${total} bytes`);
+  };
+
+  const first = await request(openingFirst ? `bytes=0-${OPENING_BYTES - 1}` : undefined);
+  if (!first.body || !Number(first.headers?.get('content-length'))) {
+    if (first.status !== 200) throw new Error(String(first.status));
+    return first.blob();
+  }
+  await read(first);
+  if (first.status === 206 && download.file!.loaded === OPENING_BYTES) {
+    await new Promise<void>((resolve, reject) => {
+      download.resume = resolve;
+      signal.addEventListener('abort', () => reject(new Error('stopped')), { once: true });
+      loadWaiting();
+    });
+    download.resume = undefined;
+    await read(await request(`bytes=${OPENING_BYTES}-`));
+  }
+  return new Blob([download.file!.data], { type: 'video/mp4' });
+};
+
+const startPreview = (url: string, openingFirst: boolean) => {
+  const download: Download = { controller: new AbortController() };
+  if (!playWhileLoading) {
+    void import('@/lib/progressive-loop').then((module) => {
+      playWhileLoading = module.playWhileLoading;
+    }, () => undefined);
+  }
+  const entry: PreviewEntry = { bytes: 0, users: 0, usedAt: performance.now(), download };
+  previews.set(url, entry);
+  entry.pending = downloadPreview(url, download, openingFirst)
+    .then((blob) => {
+      if (previews.get(url) !== entry) return;
+      entry.objectUrl = URL.createObjectURL(blob);
+      entry.bytes = blob.size;
+      trimPreviews();
+    })
+    .catch(() => {
+      if (previews.get(url) === entry) previews.delete(url);
+    })
+    .finally(() => {
+      entry.pending = undefined;
+      entry.download = undefined;
+      loadWaiting();
+    });
+};
+
+/** Starts what is waiting, one download at a time, once the screen is served. */
+const loadWaiting = () => {
+  const busy = screenNeedsConnection();
+  const loading = [...previews.values()].filter((entry) => entry.pending);
+  if (!busy) loading.forEach((entry) => entry.download?.resume?.());
+  if (loading.length || headLoading) return;
+  if (waiting.loop && (!busy || openingMayLoad())) {
+    const url = waiting.loop;
+    waiting.loop = undefined;
+    startPreview(url, busy);
+    return;
+  }
+  if (busy || !waiting.head) return;
+  const slug = waiting.head;
+  waiting.head = undefined;
+  headLoading = true;
+  void prefetchStreamHead(slug).finally(() => {
+    headLoading = false;
+    loadWaiting();
+  });
+};
+
+/** A card asks ahead as it turns; its new player gets to ask first. */
+const loadWaitingSoon = () => {
+  window.setTimeout(() => {
+    // Still held at its opening while another loop is asked for: the card
+    // moved on without showing it.
+    previews.forEach((entry, url) => {
+      if (!entry.download?.resume || !waiting.loop || waiting.loop === url) return;
+      previews.delete(url);
+      entry.download.controller.abort();
+    });
+    loadWaiting();
+  }, SETTLE_MS);
+};
+
+/** Stops background downloads that would slow down what is now on screen. */
+const yieldConnection = (slug?: string) => {
+  stopOtherHeads(slug);
+  waiting.loop = undefined;
+  waiting.head = undefined;
+  previews.forEach((entry, url) => {
+    if (!entry.download || nearlyDone(entry)) return;
+    previews.delete(url);
+    entry.download.controller.abort();
+  });
+};
+
+/** A loop on screen plays from the network, or is about to; returns the call that ends that. */
+export const trackStreamingLoop = (video: HTMLVideoElement) => {
+  streamingLoops.add(video);
+  LOOP_EVENTS.forEach((name) => video.addEventListener(name, loadWaiting));
+  return () => {
+    streamingLoops.delete(video);
+    LOOP_EVENTS.forEach((name) => video.removeEventListener(name, loadWaiting));
+    loadWaitingSoon();
+  };
+};
+
 /**
  * Downloads the preview loop a rotating card shows next (the hero's next reel,
  * the next cut in a deck, the next story), once, and keeps it in memory so the
- * turn plays at once and every later turn costs nothing.
+ * turn plays at once and every later turn costs nothing. It starts when the
+ * loop on screen no longer needs the connection.
  *
  * Safari never caches the range requests a <video> makes, so the old warm-up,
  * a hidden <video> buffering the same URL, downloaded every loop twice there
@@ -186,22 +388,23 @@ export const warmFeedVideo = (url: string | null | undefined) => {
     return;
   }
   if (getConnectionProfile().constrained) return;
-  const entry: PreviewEntry = { bytes: 0, users: 0, usedAt: performance.now() };
-  previews.set(url, entry);
-  entry.pending = fetch(url, { mode: 'cors', credentials: 'omit' })
-    .then((response) => (response.ok ? response.blob() : Promise.reject(new Error(String(response.status)))))
-    .then((blob) => {
-      if (previews.get(url) !== entry) return;
-      entry.objectUrl = URL.createObjectURL(blob);
-      entry.bytes = blob.size;
-      trimPreviews();
-    })
-    .catch(() => {
-      if (previews.get(url) === entry) previews.delete(url);
-    })
-    .finally(() => {
-      entry.pending = undefined;
-    });
+  waiting.loop = url;
+  loadWaitingSoon();
+};
+
+/**
+ * Loads the opening second of the reel a tap would open, after everything the
+ * screen needs, so the theater starts on it at once.
+ */
+export const warmReelHead = (slug: string | undefined) => {
+  if (!slug || typeof window === 'undefined' || typeof fetch === 'undefined' || getConnectionProfile().slow) return;
+  waiting.head = slug;
+  loadWaitingSoon();
+};
+
+/** The same, at once: the mouse button is down on the reel's card. */
+export const loadReelHead = (slug: string | undefined) => {
+  if (slug) void prefetchStreamHead(slug);
 };
 
 /**
@@ -226,10 +429,18 @@ export const releaseFeedPreview = (url: string) => {
 /** Settles when a warm-up of this URL that is still downloading is done. */
 export const pendingFeedPreview = (url: string) => previews.get(url)?.pending ?? null;
 
-if (typeof window !== 'undefined') {
-  // A page going into the back/forward cache keeps only the loops on screen.
-  onVideosSuspended(() => trimPreviews(0));
-}
+/**
+ * The loop is on screen while its warm-up still has a way to go: a URL that
+ * plays it from the bytes as they come in, so it starts on its first frames and
+ * is still downloaded once. `null` when it is about to finish anyway, or cannot
+ * play this way; then wait for `pendingFeedPreview`.
+ */
+export const playPendingPreview = (url: string) => {
+  const entry = previews.get(url);
+  entry?.download?.resume?.();
+  if (!entry?.download?.file || nearlyDone(entry)) return null;
+  return playWhileLoading?.(entry.download.file) ?? null;
+};
 
 const createVideo = () => {
   const video = document.createElement('video');
@@ -257,7 +468,13 @@ type Suspended = { slug: string; time: number; playing: boolean };
 const livePools = new Set<FeedPlayerPool>();
 
 if (typeof window !== 'undefined') {
-  onVideosSuspended(() => livePools.forEach((pool) => pool.suspend()));
+  onVideosSuspended(() => {
+    livePools.forEach((pool) => pool.suspend());
+    // A page going into the back/forward cache keeps only the loops on screen.
+    yieldConnection();
+    dropStreamHeads();
+    trimPreviews(0);
+  });
   onVideosResumed(() => livePools.forEach((pool) => pool.resume()));
 }
 
@@ -271,6 +488,8 @@ export class FeedPlayerPool {
   private scheduler: number | null = null;
   private suspended: Suspended[] = [];
   private blessed = false;
+  /** The reel on screen, or about to be: its opening loads before any other. */
+  private focused: string | undefined;
 
   constructor() {
     if (typeof window === 'undefined') return;
@@ -326,7 +545,7 @@ export class FeedPlayerPool {
     if (codec && !this.hlsSettled) return; // attached once hls.js is in
     if (codec && this.Hls) {
       markManagedVideo(video);
-      this.streams.set(video, new FeedStream(this.Hls, video, feedStreamSrc(slug, codec), () => this.fallBack(slug, video)));
+      this.streams.set(video, new FeedStream(this.Hls, video, slug, codec, () => this.fallBack(slug, video)));
       this.prioritise();
       return;
     }
@@ -344,18 +563,38 @@ export class FeedPlayerPool {
     releaseVideo(video);
   }
 
+  /** Names the reel on screen. Call it before acquiring the ones around it. */
+  focus(slug: string | undefined) {
+    if (this.focused === slug) return;
+    this.focused = slug;
+    this.prioritise();
+    if (this.hungry) yieldConnection(slug);
+  }
+
+  /** The reel on screen is still loading its opening, or runs low as it plays. */
+  get hungry() {
+    if ([...this.streams.values()].some((stream) => stream.hungry)) return true;
+    const video = this.focused === undefined ? undefined : this.assigned.get(this.focused);
+    if (!video || !streamCodecFor(this.focused!) || (this.hlsSettled && !this.Hls)) return false;
+    return !this.streams.get(video)?.headLoaded;
+  }
+
   /**
-   * The reel that plays comes first: while it has little buffered ahead, the
-   * reels around it hold their loading, so it never starves for a head that
-   * may never be watched. Checked twice a second while streams exist.
+   * The reel on screen comes first: until its opening is in, and while it
+   * plays with little buffered ahead, the reels around it hold their loading,
+   * so it never waits for a head that may never be watched. Checked twice a
+   * second while streams exist.
    */
   private readonly prioritise = () => {
-    const streams = [...this.streams.values()];
-    const hungry = streams.some((stream) => stream.hungry);
-    streams.forEach((stream) => stream.setLoading(stream.playing || !hungry));
-    if (streams.length && this.scheduler === null) {
+    const { hungry } = this;
+    this.streams.forEach((stream, video) => {
+      const first = stream.playing || (this.focused !== undefined && this.assigned.get(this.focused) === video);
+      stream.setLoading(first || !hungry);
+    });
+    if (!hungry) loadWaiting();
+    if (this.streams.size && this.scheduler === null) {
       this.scheduler = window.setInterval(this.prioritise, 500);
-    } else if (!streams.length && this.scheduler !== null) {
+    } else if (!this.streams.size && this.scheduler !== null) {
       window.clearInterval(this.scheduler);
       this.scheduler = null;
     }

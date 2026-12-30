@@ -154,6 +154,7 @@ export const FeedPoolSync = ({
 }) => {
   useLayoutEffect(() => {
     pool.retain(keep);
+    pool.focus(active !== undefined && keep.includes(active) ? active : undefined);
     if (previous !== undefined && keep.includes(previous)) pool.acquire(previous, 'metadata');
     if (next === undefined || !keep.includes(next)) return undefined;
     // A next reel already in the pool keeps what it has (a swipe back makes

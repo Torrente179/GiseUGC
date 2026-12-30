@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties, type PointerEvent } from 'react';
 import { createPortal } from 'react-dom';
 import { useTranslation } from '@/lib/locale-context';
 import SplitTextReveal from '@/components/motion/SplitTextReveal';
 import { useMediaSession } from '@/components/media/MediaSessionProvider';
 import { scrollToY } from '@/lib/motion/native-scroll';
 import { canPlayHevc } from '@/lib/feed-media';
+import { getConnectionProfile } from '@/lib/media-playback-scheduler';
 import { releaseVideo } from '@/lib/video-lifecycle';
 import { useScrollReveal } from '@/hooks/use-scroll-reveal';
 import { SITE_PROOF } from '@/data/site-proof';
@@ -114,6 +115,27 @@ const useColumnCount = () => {
   return count;
 };
 
+type ReviewVideoFile = NonNullable<FiverrReview['video']>;
+
+const reviewSrc = (video: ReviewVideoFile) => (video.hevc && canPlayHevc() ? video.hevc : video.src);
+
+/** Header and first frames of a review's video. */
+const REVIEW_OPENING_BYTES = 1024 * 1024;
+const openedAhead = new Set<string>();
+
+/**
+ * The mouse is on a review's video: its opening goes into the browser's cache
+ * (and the CDN's), so the dialog finds it there. Once per video.
+ */
+const openAhead = (event: PointerEvent, video: ReviewVideoFile) => {
+  const src = reviewSrc(video);
+  if (event.pointerType !== 'mouse' || openedAhead.has(src) || getConnectionProfile().slow) return;
+  openedAhead.add(src);
+  void fetch(src, { credentials: 'omit', headers: { Range: `bytes=0-${REVIEW_OPENING_BYTES - 1}` } })
+    .then((response) => response.arrayBuffer())
+    .catch(() => undefined);
+};
+
 type CardProps = {
   review: FiverrReview;
   locale: 'es' | 'en';
@@ -165,6 +187,7 @@ const ReviewCard = ({ review, locale, countryName, ago, onPlay }: CardProps) => 
           type="button"
           className="fr-card-video"
           aria-label={t('testimonials.playVideo', { user: review.user })}
+          onPointerEnter={(event) => openAhead(event, review.video!)}
           onClick={(event) => onPlay(review, event.currentTarget)}
         >
           <span className="fr-card-video-thumb">
@@ -219,6 +242,7 @@ const FeaturedVideo = ({ active, onPick, countryName, ago, onPlay }: FeatureProp
           type="button"
           className="fr-feature-tile"
           aria-label={t('testimonials.playVideo', { user: review.user })}
+          onPointerEnter={(event) => openAhead(event, review.video!)}
           onClick={(event) => onPlay(review, event.currentTarget)}
         >
           <img src={video.poster} alt="" width={video.width} height={video.height} decoding="async" />
@@ -270,8 +294,6 @@ const FeaturedVideo = ({ active, onPick, countryName, ago, onPlay }: FeatureProp
   );
 };
 
-type ReviewVideoFile = NonNullable<FiverrReview['video']>;
-
 /**
  * A review's video: HEVC where the browser plays it, else the H.264 file. It
  * frees its stream as soon as the dialog closes, rather than whenever the
@@ -279,7 +301,7 @@ type ReviewVideoFile = NonNullable<FiverrReview['video']>;
  */
 const ReviewVideo = ({ video }: { video: ReviewVideoFile }) => {
   const ref = useRef<HTMLVideoElement>(null);
-  const [src, setSrc] = useState(() => (video.hevc && canPlayHevc() ? video.hevc : video.src));
+  const [src, setSrc] = useState(() => reviewSrc(video));
 
   useEffect(() => {
     const element = ref.current;

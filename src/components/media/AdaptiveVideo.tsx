@@ -17,8 +17,10 @@ import {
   feedVideoSrc,
   holdFeedPreview,
   pendingFeedPreview,
+  playPendingPreview,
   releaseFeedPreview,
   resolveFeedSource,
+  trackStreamingLoop,
 } from '@/lib/feed-media';
 import { releaseVideo } from '@/lib/video-lifecycle';
 
@@ -334,6 +336,8 @@ const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
         const avcSrc = feedVideoSrc(feed.media, feed.kind, 'avc');
         let attached = feed.src;
         let heldPreview = false;
+        let endStreaming: (() => void) | null = null;
+        let loading: ReturnType<typeof playPendingPreview> = null;
         const attach = (url: string) => {
           attached = url;
           attachFallbackSource(video, url);
@@ -341,10 +345,17 @@ const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
         const attachPreview = () => {
           const local = holdFeedPreview(feed.src);
           heldPreview = local !== null;
+          if (!local) endStreaming = trackStreamingLoop(video);
           attach(local ?? feed.src);
         };
         const handleFeedError = () => {
           if (cancelled || video.getAttribute('src') !== attached) return;
+          if (loading) {
+            loading.stop();
+            loading = null;
+            attach(feed.src);
+            return;
+          }
           if (heldPreview) {
             heldPreview = false;
             releaseFeedPreview(feed.src);
@@ -359,11 +370,17 @@ const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
         if (feed.kind !== 'preview') {
           attach(feed.src);
         } else if (warming) {
-          // Its download is already under way; streaming it as well would
-          // fetch the same file twice.
-          void warming.then(() => {
-            if (!cancelled) attachPreview();
-          });
+          // Its download is already under way: play it from what is in, or if it
+          // is about to finish, wait. Streaming it as well would fetch the same
+          // file twice.
+          loading = playPendingPreview(feed.src);
+          if (loading) {
+            attach(loading.url);
+          } else {
+            void warming.then(() => {
+              if (!cancelled) attachPreview();
+            });
+          }
         } else {
           attachPreview();
         }
@@ -371,6 +388,8 @@ const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
           cancelled = true;
           video.removeEventListener('error', handleFeedError);
           if (heldPreview) releaseFeedPreview(feed.src);
+          loading?.stop();
+          endStreaming?.();
         };
       }
 

@@ -6,9 +6,24 @@ type Listener = (event: string, data: { fatal: boolean }) => void;
 
 const instances: FakeHls[] = [];
 
+type Callbacks = { onSuccess: (response: { data: string | ArrayBuffer }) => void; onAbort?: () => void };
+type Request = { url: string; rangeStart?: number; rangeEnd?: number };
+
+/** hls.js's own loader: what the shipped playlist and head cannot answer. */
+const sent: Request[] = [];
+class FakeLoader {
+  stats = { aborted: false, loading: {} };
+  load(context: Request) {
+    sent.push(context);
+  }
+  abort() {}
+  destroy() {}
+}
+
 class FakeHls {
   static Events = { ERROR: 'hlsError' };
   static isSupported = () => true;
+  static DefaultConfig = { loader: FakeLoader };
   config: Record<string, number | boolean>;
   source = '';
   media: HTMLVideoElement | null = null;
@@ -220,5 +235,112 @@ describe('feed streams', () => {
     pageEvent('pageshow', true);
     expect(instances).toHaveLength(2);
     expect(instances[1].destroyed).toBe(false);
+  });
+
+  it('ships every playlist, word for word as on R2', async () => {
+    const { stream } = await load();
+    const { FEED_PLAYLISTS } = await import('@/data/feed-playlists');
+    expect(Object.keys(FEED_PLAYLISTS)).toEqual(Object.keys(FEED_STREAMS));
+    Object.entries(FEED_STREAMS).forEach(([slug, codecs]) => {
+      expect(Object.keys(FEED_PLAYLISTS[slug])).toEqual([...codecs]);
+    });
+    expect(stream.expandPlaylist([800, [500, 300], [1_000_000, 466_667]], 'avc.mp4')).toBe(
+      [
+        '#EXTM3U',
+        '#EXT-X-VERSION:7',
+        '#EXT-X-TARGETDURATION:1',
+        '#EXT-X-PLAYLIST-TYPE:VOD',
+        '#EXT-X-MEDIA-SEQUENCE:0',
+        '#EXT-X-MAP:URI="avc.mp4",BYTERANGE="800@0"',
+        '#EXTINF:1.000000,',
+        '#EXT-X-BYTERANGE:500@800',
+        'avc.mp4',
+        '#EXTINF:0.466667,',
+        '#EXT-X-BYTERANGE:300@1300',
+        'avc.mp4',
+        '#EXT-X-ENDLIST',
+        '',
+      ].join('\n'),
+    );
+  });
+
+  describe('the first request', () => {
+    const file = `${BASE}/${avcSlug}/s1/avc.mp4`;
+    const request = (rangeStart: number, rangeEnd: number, url = file) =>
+      new Promise<string | ArrayBuffer>((resolve, reject) => {
+        const Loader = instances[0].config.loader as unknown as new (config: object) => {
+          load: (context: Request, config: object, callbacks: Callbacks) => void;
+        };
+        new Loader({}).load({ url, rangeStart, rangeEnd }, {}, {
+          onSuccess: ({ data }) => resolve(data),
+          onAbort: () => reject(new Error('aborted')),
+        });
+      });
+    const start = async () => {
+      withMediaSource(false);
+      const { stream, media } = await load();
+      const { FEED_PLAYLISTS } = await import('@/data/feed-playlists');
+      const [init, sizes] = FEED_PLAYLISTS[avcSlug].avc!;
+      await settle(stream);
+      sent.length = 0;
+      return { stream, media, init, first: sizes[0] };
+    };
+
+    it('brings the init and first segments together, and no playlist', async () => {
+      const { media, init, first } = await start();
+      const fetchMock = vi.fn(async () => new Response(new Uint8Array(init + first).fill(7), { status: 206 }));
+      vi.stubGlobal('fetch', fetchMock);
+      new media.FeedPlayerPool().acquire(avcSlug);
+      await vi.waitFor(() => expect(instances).toHaveLength(1));
+
+      expect(await request(0, 0, `${BASE}/${avcSlug}/s1/avc.m3u8`)).toContain('#EXTM3U');
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(((await request(0, init)) as ArrayBuffer).byteLength).toBe(init);
+      expect(((await request(init, init + first)) as ArrayBuffer).byteLength).toBe(first);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+      expect(fetchMock).toHaveBeenCalledWith(file, expect.objectContaining({ headers: { Range: `bytes=0-${init + first - 1}` } }));
+      expect(sent).toEqual([]);
+    });
+
+    it('goes back to hls.js’s own requests when it fails', async () => {
+      const { media, init } = await start();
+      vi.stubGlobal('fetch', vi.fn(async () => new Response(null, { status: 503 })));
+      new media.FeedPlayerPool().acquire(avcSlug);
+      await vi.waitFor(() => expect(instances).toHaveLength(1));
+      void request(0, init);
+      await vi.waitFor(() => expect(sent).toEqual([{ url: file, rangeStart: 0, rangeEnd: init }]));
+    });
+
+    it('uses a head loaded ahead, again and again', async () => {
+      const { stream, media, init, first } = await start();
+      const fetchMock = vi.fn(async () => new Response(new Uint8Array(init + first), { status: 206 }));
+      vi.stubGlobal('fetch', fetchMock);
+      await stream.prefetchStreamHead(avcSlug);
+      await stream.prefetchStreamHead(avcSlug);
+      new media.FeedPlayerPool().acquire(avcSlug);
+      await vi.waitFor(() => expect(instances).toHaveLength(1));
+      await request(0, init);
+      await request(init, init + first);
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    });
+  });
+
+  it('holds the reels around the one on screen until its opening is in', async () => {
+    withMediaSource(true);
+    const { stream, media } = await load();
+    const pool = new media.FeedPlayerPool();
+    await settle(stream);
+    pool.focus(avcSlug);
+    pool.acquire(hevcSlug, 'metadata');
+    const active = pool.acquire(avcSlug)!;
+    const [around, onScreen] = instances;
+    expect(around.loading).toBe(false);
+    expect(onScreen.loading).toBe(true);
+
+    Object.defineProperty(active, 'buffered', { value: { length: 1, start: () => 0, end: () => 2 } });
+    pool.focus(undefined);
+    pool.focus(avcSlug);
+    expect(around.loading).toBe(true);
+    pool.destroy();
   });
 });
