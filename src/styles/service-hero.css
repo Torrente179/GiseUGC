@@ -560,11 +560,28 @@
 }
 
 .svm-bar-fill.is-done { width: 100%; }
-.svm-bar-fill.is-running { animation: svm-fill 6s linear both; }
+
+/* The running bar is a full-width window and its fill slides in from the left,
+   so the leading end stays round. Animating `width` laid the page out again on
+   every frame of every story. */
+.svm-bar-fill.is-running {
+  width: 100%;
+  overflow: hidden;
+  background: none;
+}
+
+.svm-bar-fill.is-running::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  background: #fff;
+  animation: svm-fill 6s linear both;
+}
 
 @keyframes svm-fill {
-  from { width: 0; }
-  to { width: 100%; }
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
 }
 
 .svm-body {
@@ -633,7 +650,7 @@
 @media (prefers-reduced-motion: reduce) {
   .svh-frame-swap,
   .svm-card-swap { animation: none; }
-  .svm-bar-fill.is-running { animation: none; width: 100%; }
+  .svm-bar-fill.is-running::before { animation: none; }
   .svh-thumb,
   .svh-play { transition: none; }
 }

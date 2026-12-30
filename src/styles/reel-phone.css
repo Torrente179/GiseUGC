@@ -399,7 +399,11 @@
 .reel-phone__floats svg:nth-child(3) { left: -1.5cqw; width: 4cqw; height: 4cqw; }
 
 @media (prefers-reduced-motion: no-preference) {
+  /* Full width, uncovered by a transform: animating `width` laid the page out
+     again on every frame for as long as a reel was playing. */
   .reel-phone__progress-fill.is-playing {
+    width: 100%;
+    transform-origin: 0 50%;
     animation: reel-phone-progress var(--reel-clip-ms, 3500ms) linear both;
   }
 
@@ -437,8 +441,8 @@
 }
 
 @keyframes reel-phone-progress {
-  from { width: 0; }
-  to { width: 100%; }
+  from { transform: scaleX(0); }
+  to { transform: scaleX(1); }
 }
 
 @keyframes reel-phone-burst {

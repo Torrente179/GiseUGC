@@ -861,6 +861,11 @@
   .feed-hero__scene--mirror {
     top: auto;
     bottom: calc(100% - 1px);
+    /* Only the strip that can show, cut from the photo's top at the same
+       scale: a full-height mirror doubled the size of the scene's layer. */
+    height: 30%;
+    object-fit: cover;
+    object-position: 50% 0;
     transform: scaleY(-1);
   }
 
