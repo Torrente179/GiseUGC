@@ -376,6 +376,14 @@ const AdaptiveVideo = forwardRef<HTMLVideoElement, AdaptiveVideoProps>(
           loading = playPendingPreview(feed.src);
           if (loading) {
             attach(loading.url);
+            // Safety net: if the whole file is in and this player still shows
+            // no frame, it plays the finished file from memory instead.
+            void warming.then(() => {
+              if (cancelled || !loading || video.readyState >= 2) return;
+              loading.stop();
+              loading = null;
+              attachPreview();
+            });
           } else {
             void warming.then(() => {
               if (!cancelled) attachPreview();
